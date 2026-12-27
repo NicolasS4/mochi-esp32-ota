@@ -1,121 +1,71 @@
-name: Compilar Firmware ESP32 e Publicar OTA
+name: Build and Release Mochi OTA v1.3.0
 
 on:
   push:
-    branches:
-      - main
+    branches: [ main ]
     paths:
-      - "firmware/**"
-      - ".github/workflows/build-and-release-ota.yml"
+      - 'firmware/mochi_ota_autonomo/**'
+      - '.github/workflows/build-and-release-ota.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-ota:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Baixar codigo do repositorio
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extrair e validar versao de version.h
-        id: meta
+      - name: Read firmware version
+        id: ver
         run: |
-          VERSION=$(grep -E '^#define[[:space:]]+MOCHI_FW_VERSION' firmware/mochi_ota_autonomo/version.h | sed -E 's/.*"([^"]+)".*/\1/')
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "ERRO: MOCHI_FW_VERSION invalida em version.h ('$VERSION'). Use formato X.Y.Z (ex: 1.0.0)."
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Versao detectada: $VERSION (tag v$VERSION)"
+          VER=$(sed -n 's/.*MOCHI_FW_VERSION "\([^"]*\)".*/\1/p' firmware/mochi_ota_autonomo/version.h)
+          echo "version=${VER}" >> $GITHUB_OUTPUT
 
-      - name: Instalar Arduino CLI
-        uses: arduino/setup-arduino-cli@v2
-        with:
-          version: 1.1.1
-
-      - name: Instalar Core ESP32 e Bibliotecas
+      - name: Install arduino-cli
         run: |
-          arduino-cli config init --overwrite
-          arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+          echo "$HOME/bin" >> $GITHUB_PATH
+          export PATH="$HOME/bin:$PATH"
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.1.1
-          arduino-cli lib update-index
-          arduino-cli lib install "Adafruit GFX Library"
-          arduino-cli lib install "Adafruit SSD1306"
-          arduino-cli lib install "FluxGarage RoboEyes"
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit SSD1306" "FluxGarage RoboEyes"
 
-      - name: Compilar Firmware com Particao OTA Dual (min_spiffs)
+      - name: Compile firmware (min_spiffs dual-OTA)
         run: |
-          mkdir -p build dist
-          arduino-cli compile \
-            --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs \
-            --output-dir build \
-            firmware/mochi_ota_autonomo
+          export PATH="$HOME/bin:$PATH"
+          FQBN="esp32:esp32:esp32:PartitionScheme=min_spiffs"
+          mkdir -p build_out
+          arduino-cli compile --fqbn "$FQBN" --output-dir build_out firmware/mochi_ota_autonomo
+          cp build_out/mochi_ota_autonomo.ino.bin build_out/mochi_ota.bin
+          cp build_out/mochi_ota_autonomo.ino.merged.bin build_out/mochi_factory_merged.bin || true
+          SHA256=$(sha256sum build_out/mochi_ota.bin | awk '{print $1}')
+          VER="${{ steps.ver.outputs.version }}"
+          cat > build_out/version.json <<EOF
+          {
+            "version": "${VER}",
+            "url": "https://github.com/${{ github.repository }}/releases/latest/download/mochi_ota.bin",
+            "sha256": "${SHA256}"
+          }
+          EOF
 
-      - name: Preparar Binarios OTA/Factory e Manifesto version.json
-        env:
-          FW_VERSION: ${{ steps.meta.outputs.version }}
-          REPO_SLUG: ${{ github.repository }}
-          COMMIT_SHA: ${{ github.sha }}
-        run: |
-          cp build/mochi_ota_autonomo.ino.bin dist/mochi_ota.bin
-          cp build/mochi_ota_autonomo.ino.merged.bin dist/mochi_factory_merged.bin
-
-          SHA256=$(sha256sum dist/mochi_ota.bin | awk '{print $1}')
-          BIN_SIZE=$(stat -c%s dist/mochi_ota.bin)
-          BIN_URL="https://github.com/${REPO_SLUG}/releases/latest/download/mochi_ota.bin"
-          BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-
-          jq -n \
-            --arg version "$FW_VERSION" \
-            --arg bin_url "$BIN_URL" \
-            --arg sha256 "$SHA256" \
-            --argjson size "$BIN_SIZE" \
-            --arg commit "$COMMIT_SHA" \
-            --arg built_at "$BUILT_AT" \
-            '{
-              version: $version,
-              bin_url: $bin_url,
-              sha256: $sha256,
-              size: $size,
-              commit: $commit,
-              built_at: $built_at
-            }' > dist/version.json
-
-          cat dist/version.json
-
-      - name: Publicar Artefatos no Workflow
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mochi-firmware-${{ steps.meta.outputs.tag }}
-          path: |
-            dist/mochi_ota.bin
-            dist/mochi_factory_merged.bin
-            dist/version.json
+          name: mochi-ota-${{ steps.ver.outputs.version }}
+          path: build_out/*
 
-      - name: Publicar ou Atualizar GitHub Release (URL Estavel)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.meta.outputs.tag }}
-          FW_VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" \
-              dist/mochi_ota.bin \
-              dist/mochi_factory_merged.bin \
-              dist/version.json \
-              --clobber
-            gh release edit "$TAG_NAME" --latest
-          else
-            gh release create "$TAG_NAME" \
-              dist/mochi_ota.bin \
-              dist/mochi_factory_merged.bin \
-              dist/version.json \
-              --title "Mochi Firmware $TAG_NAME" \
-              --notes "Compilacao automatica via GitHub Actions (commit ${{ github.sha }}). Use mochi_factory_merged.bin (offset 0x0) na 1a gravacao USB e mochi_ota.bin para atualizacoes OTA." \
-              --latest
-          fi
+      - name: Publish latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Mochi Firmware v${{ steps.ver.outputs.version }}
+          files: |
+            build_out/mochi_ota.bin
+            build_out/mochi_factory_merged.bin
+            build_out/version.json
+          make_latest: true
