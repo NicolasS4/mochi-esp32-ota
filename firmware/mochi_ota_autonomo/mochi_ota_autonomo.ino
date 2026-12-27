@@ -7,988 +7,1260 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <esp_ota_ops.h>
-#include <esp_system.h>
 #include <mbedtls/sha256.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <FluxGarage_RoboEyes.h>
+
 #include "version.h"
 #include "sons_mochi_buzzer.h"
 
-// ==================== CONFIGURACAO DE HARDWARE (PINOS D) ====================
-#define SCREEN_WIDTH       128
-#define SCREEN_HEIGHT      64
-#define OLED_ADDR          0x3C
-#define OLED_ROTATION      2
-#define EYES_ZONE_H        40
+// ==================== HARDWARE & PINAGEM CONFIRMADA ====================
+#define SCREEN_WIDTH        128
+#define SCREEN_HEIGHT       64
+#define OLED_ADDR           0x3C
+#define OLED_ROTATION       2       // 180 graus na caixa do Mochi
+#define EYES_ZONE_H         40      // 0..39: RoboEyes | 40: divisor | 41..53: Pong | 54..63: fala
 
-#define PIN_I2C_SDA        21   // D21
-#define PIN_I2C_SCL        22   // D22
-#define PIN_BUZZER         14   // D14
-#define PIN_LED_VERDE      25   // D25
-#define PIN_LED_AMARELO    26   // D26
-#define PIN_LED_VERMELHO   27   // D27
-#define PIN_BOTAO          0    // D0 (BOOT onboard, ativo em LOW)
+#define I2C_SDA             21      // D21
+#define I2C_SCL             22      // D22
+#define I2C_CLOCK_HZ        400000UL
 
-// ==================== CONFIGURACAO PADRAO DE REDE E OTA ====================
-// Estes valores sao usados no primeiro boot e podem ser alterados a qualquer
-// momento pelo celular POCO em http://192.168.4.1/ (salvos na flash NVS).
-static const char* DEFAULT_AP_SSID      = "Mochi-AP";
-static const char* DEFAULT_AP_PASS      = "mochi1234";
+#define PIN_BUZZER          14      // D14
+#define PIN_LED_VERDE       25      // D25
+#define PIN_LED_AMARELO     26      // D26
+#define PIN_LED_VERMELHO    27      // D27
+#define PIN_BOTAO           0       // D0 (BOOT - INPUT_PULLUP)
 
-static const char* DEFAULT_WIFI_SSID    = "SEU_WIFI_OU_HOTSPOT_POCO";
-static const char* DEFAULT_WIFI_PASS    = "SUA_SENHA_WIFI";
+// ==================== CONFIGURACOES DE REDE & OTA GITHUB ====================
+// Preencha seu Wi-Fi/Hotspot aqui ou configure pelo celular em http://192.168.4.1/
+static const char* DEFAULT_WIFI_SSID = "SEU_WIFI_AQUI";
+static const char* DEFAULT_WIFI_PASS = "SUA_SENHA_AQUI";
 
-// Para repositorio PUBLICO no GitHub (recomendado):
-//   https://github.com/NicolasS4/mochi-esp32-ota/releases/latest/download/version.json
-// Para repositorio PRIVADO no GitHub (preencha tambem DEFAULT_OTA_TOKEN):
-//   https://api.github.com/repos/NicolasS4/mochi-esp32-ota/releases/latest
-static const char* DEFAULT_OTA_URL      = "https://github.com/NicolasS4/mochi-esp32-ota/releases/latest/download/version.json";
-static const char* DEFAULT_OTA_TOKEN    = ""; // Deixe vazio "" se o repositorio for publico
+static const char* AP_SSID           = "Mochi-AP";
+static const char* AP_PASS           = "mochi1234";
 
-static const bool     DEFAULT_AUTO_OTA  = true;
-static const uint32_t DEFAULT_OTA_MIN   = 30;     // Checagem automatica a cada 30 min
-static const uint32_t FPS_TARGET        = 40;
-static const uint32_t REMOTE_TIMEOUT_MS = 6000UL;
-static const uint32_t BTN_OTA_HOLD_MS   = 3000UL; // Segurar D0 por 3s dispara OTA
+static const char* OTA_VERSION_URL   = "https://github.com/NicolasS4/mochi-esp32-ota/releases/latest/download/version.json";
+static const uint32_t OTA_CHECK_INTERVAL_MS = 1800000UL; // 30 min
+static const uint32_t BOOT_STABLE_MS        = 15000UL;   // 15 s sem crash valida OTA
 
-// ==================== CANVAS ISOLADO PARA OLHOS (0..39 PX) ====================
+// ==================== CADENCIA & TEMPORIZADORES ====================
+#define SERIAL_BAUD         115200UL
+#define RX_LINE_MAX         320
+#define PHYSICS_HZ          60
+#define OLED_FPS            30
+#define REMOTE_TIMEOUT_MS   5000UL
+
+// ==================== CANVAS ISOLADO PARA ROBOEYES (0..39) ====================
+// Bloqueia desenhos abaixo de y=39 e anula display() interno para commit unico sem flicker
 class OledEyeCanvas : public Adafruit_GFX {
 public:
   explicit OledEyeCanvas(Adafruit_SSD1306 &d)
-      : Adafruit_GFX(SCREEN_WIDTH, EYES_ZONE_H), target(d) {}
+      : Adafruit_GFX(SCREEN_WIDTH, EYES_ZONE_H), _target(d) {}
 
   void drawPixel(int16_t x, int16_t y, uint16_t c) override {
-    if (y >= 0 && y < EYES_ZONE_H) target.drawPixel(x, y, c);
+    if (y >= 0 && y < EYES_ZONE_H) _target.drawPixel(x, y, c);
   }
   void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t c) override {
-    if (y >= 0 && y < EYES_ZONE_H) target.drawFastHLine(x, y, w, c);
+    if (y >= 0 && y < EYES_ZONE_H) _target.drawFastHLine(x, y, w, c);
   }
   void drawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t c) override {
     if (h <= 0 || y >= EYES_ZONE_H) return;
     if (y < 0) { h += y; y = 0; }
     if (y + h > EYES_ZONE_H) h = EYES_ZONE_H - y;
-    if (h > 0) target.drawFastVLine(x, y, h, c);
+    if (h > 0) _target.drawFastVLine(x, y, h, c);
   }
   void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t c) override {
     if (w <= 0 || h <= 0 || y >= EYES_ZONE_H) return;
     if (y < 0) { h += y; y = 0; }
     if (y + h > EYES_ZONE_H) h = EYES_ZONE_H - y;
-    if (h > 0) target.fillRect(x, y, w, h, c);
+    if (h > 0) _target.fillRect(x, y, w, h, c);
   }
   void clearDisplay() {
-    target.fillRect(0, 0, SCREEN_WIDTH, EYES_ZONE_H, SSD1306_BLACK);
+    _target.fillRect(0, 0, SCREEN_WIDTH, EYES_ZONE_H, SSD1306_BLACK);
   }
-  void display() {} // Commit atomico feito apenas uma vez no loop principal
+  void display() {}
 
 private:
-  Adafruit_SSD1306 &target;
+  Adafruit_SSD1306 &_target;
 };
 
-// ==================== OBJETOS GLOBAIS ====================
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1, 100000UL, 100000UL);
-OledEyeCanvas eyeCanvas(display);
-RoboEyes<OledEyeCanvas> roboEyes(eyeCanvas);
-WebServer server(80);
-Preferences prefs;
+// ==================== MOTOR DE IA RL DO SPIKE-PONG (Q-LEARNING + OPONENTE) ====================
+// Arena: X em [4..123], Y em [42..52] (11 px uteis entre divisor y=40 e fala y=54)
+static constexpr float ARENA_TOP         = 42.0f;
+static constexpr float ARENA_BOT         = 52.0f;
+static constexpr float ARENA_MID_Y       = 47.0f;
+static constexpr float MOCHI_PADDLE_X    = 5.0f;
+static constexpr float RIVAL_PADDLE_X    = 122.0f;
+static constexpr float PADDLE_HALF_H     = 2.3f;
+static constexpr uint8_t PONTOS_POR_SET  = 5;
 
-enum Sentimento {
-  SENT_NEUTRO = 0,
-  SENT_FELIZ,
-  SENT_TRISTE,
-  SENT_BRAVO,
-  SENT_SURPRESO,
-  SENT_SONOLENTO,
-  SENT_APAIXONADO
+// Espaco de estados compacto: 3 zonas X * 6 faixas deltaY * 3 direcoes vy * 4 zonas rival = 216 estados
+static constexpr int AI_X_BINS           = 3;
+static constexpr int AI_DY_BINS          = 6;
+static constexpr int AI_VY_BINS          = 3;
+static constexpr int AI_RIVAL_BINS       = 4;
+static constexpr int AI_NUM_STATES       = AI_X_BINS * AI_DY_BINS * AI_VY_BINS * AI_RIVAL_BINS; // 216
+static constexpr int AI_NUM_ACTIONS      = 5;
+
+enum AcaoPong : uint8_t {
+  ACAO_MANTER = 0,       // Segurar posicao alinhada
+  ACAO_RASTREAR = 1,     // Seguir ponto de impacto previsto
+  ACAO_SPRINT = 2,       // Aceleracao maxima ate o intercepto
+  ACAO_MIRAR_TOPO = 3,   // Bater com borda inferior para jogar bola no topo (y=42)
+  ACAO_MIRAR_BASE = 4    // Bater com borda superior para jogar bola na base (y=52)
 };
 
-Sentimento sentimentoAtual = SENT_FELIZ;
-bool oledOk = false;
-bool modoRemoto = false;
-uint32_t ultimoRemotoMs = 0;
-uint32_t buzzerOffMs = 0;
-uint32_t ultimoFrameMs = 0;
-uint32_t ultimoStatusMs = 0;
-uint32_t ultimoWifiTentativaMs = 0;
-uint32_t ultimoOtaCheckMs = 0;
+struct BlobPersistenciaAI {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t reserved;
+  uint32_t vitoriasMochi;
+  uint32_t derrotasMochi;
+  uint32_t totalRallies;
+  uint32_t recordeRally;
+  float epsilon;
+  float rivalWeakTop;
+  float rivalWeakBot;
+  float qTable[AI_NUM_STATES][AI_NUM_ACTIONS];
+};
 
-// Configuracoes persistidas na NVS
-String cfgWifiSsid;
-String cfgWifiPass;
-String cfgOtaUrl;
-String cfgOtaToken;
-bool cfgAutoOta = DEFAULT_AUTO_OTA;
-uint32_t cfgOtaIntervalMin = DEFAULT_OTA_MIN;
+static constexpr uint32_t AI_MAGIC_HEADER = 0x4D4F4349UL; // "MOCI"
+static constexpr uint16_t AI_BLOB_VER     = 2;
 
-// Estado do OTA e diagnostico
-bool otaEmAndamento = false;
-int otaProgressoPct = 0;
-String otaStatusTexto = "Pronto (v" MOCHI_FW_VERSION ")";
-String otaUltimaVersaoRemota = MOCHI_FW_VERSION;
-String particaoAtivaLabel = "desconhecida";
-bool rollbackConfirmado = false;
+class PongRLAgent {
+public:
+  // Estatisticas e estado publico
+  uint32_t vitoriasMochi = 0;
+  uint32_t derrotasMochi = 0;
+  uint32_t totalRallies  = 0;
+  uint32_t rallyAtual    = 0;
+  uint32_t recordeRally  = 0;
+  uint8_t  pontosMochi   = 0;
+  uint8_t  pontosRival   = 0;
 
-// Fala e buffer Serial
-char falaAtual[48] = "Mochi OTA pronto!";
-char rxBuf[256];
-size_t rxLen = 0;
+  float bx = 64.0f, by = 47.0f;
+  float vx = -1.35f, vy = 0.45f;
+  float mochiY = 47.0f;
+  float rivalY = 47.0f;
 
-// Estado do Spike-Pong (autonomo ou remoto)
-int bx = 64, by = 48, vx = 2, vy = 1, py = 48;
-int score = 0, bestScore = 0, ep = 1;
+  float epsilon      = 0.42f; // Exploracao inicial equilibrada -> decai para 0.05
+  float alpha        = 0.24f; // Taxa de aprendizado TD
+  float gamma        = 0.90f; // Fator de desconto futuro
+  float rivalWeakTop = 0.50f; // Fraqueza estimada do rival no topo [0..1]
+  float rivalWeakBot = 0.50f; // Fraqueza estimada do rival na base [0..1]
+  float recompensaAcumulada = 0.0f;
+  bool dirtyNvs      = false;
 
-// Botao BOOT (D0)
-bool ultimoBtn = HIGH;
-bool btnCurtoDisparado = false;
-bool btnLongoDisparado = false;
-uint32_t btnPressionadoDesdeMs = 0;
-uint32_t debounceMs = 0;
-
-// ==================== BUZZER NAO BLOQUEANTE (CORE 2.X E 3.X) ====================
-void buzzerInit() {
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
-  ledcAttach(PIN_BUZZER, 2000, 10);
-  ledcWriteTone(PIN_BUZZER, 0);
-#else
-  pinMode(PIN_BUZZER, OUTPUT);
-  noTone(PIN_BUZZER);
-#endif
-}
-
-void buzzerSetFreq(uint32_t freq) {
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
-  ledcWriteTone(PIN_BUZZER, freq);
-#else
-  if (freq > 0) tone(PIN_BUZZER, freq);
-  else noTone(PIN_BUZZER);
-#endif
-}
-
-void tocarSom(uint32_t freq, uint32_t durMs) {
-  if (freq > 0 && durMs > 0) {
-    buzzerSetFreq(freq);
-    buzzerOffMs = millis() + durMs;
-  }
-}
-
-void atualizarBuzzer(uint32_t agora) {
-  if (buzzerOffMs > 0 && (int32_t)(agora - buzzerOffMs) >= 0) {
-    buzzerSetFreq(0);
-    buzzerOffMs = 0;
-  }
-}
-
-// ==================== EXPRESSOES, LEDS E RENDERIZACAO SEM FLICKER ====================
-void aplicarSentimento(Sentimento s, const char* fala, bool som) {
-  sentimentoAtual = s;
-  if (fala && fala[0] != '\0') {
-    snprintf(falaAtual, sizeof(falaAtual), "%s", fala);
+  void begin(Preferences &prefs) {
+    _prefs = &prefs;
+    carregarDeNvs();
+    iniciarNovaBola(true);
   }
 
-  roboEyes.setWidth(28, 28);
-  roboEyes.setHeight(24, 24);
-  roboEyes.setCuriosity(false);
-
-  switch (s) {
-    case SENT_FELIZ:
-      roboEyes.setMood(HAPPY);
-      roboEyes.setAutoblinker(true, 3, 2);
-      roboEyes.setIdleMode(true, 2, 2);
-      if (som) TOCAR_MOCHI(PIN_BUZZER, FELIZ);
-      break;
-    case SENT_APAIXONADO:
-      roboEyes.setMood(HAPPY);
-      roboEyes.setAutoblinker(true, 2, 2);
-      roboEyes.setIdleMode(true, 2, 2);
-      roboEyes.anim_laugh();
-      if (som) TOCAR_MOCHI(PIN_BUZZER, CARINHO);
-      break;
-    case SENT_TRISTE:
-      roboEyes.setMood(TIRED);
-      roboEyes.setAutoblinker(true, 4, 2);
-      roboEyes.setIdleMode(false, 3, 2);
-      if (som) TOCAR_MOCHI(PIN_BUZZER, TRISTE);
-      break;
-    case SENT_BRAVO:
-      roboEyes.setMood(ANGRY);
-      roboEyes.setAutoblinker(true, 2, 1);
-      roboEyes.setIdleMode(true, 1, 2);
-      if (som) TOCAR_MOCHI(PIN_BUZZER, BRAVO);
-      break;
-    case SENT_SURPRESO:
-      roboEyes.setMood(DEFAULT);
-      roboEyes.setHeight(32, 32);
-      roboEyes.setAutoblinker(false, 4, 2);
-      if (som) TOCAR_MOCHI(PIN_BUZZER, SURPRESO);
-      break;
-    case SENT_SONOLENTO:
-      roboEyes.setMood(TIRED);
-      roboEyes.setHeight(13, 13);
-      roboEyes.setAutoblinker(true, 5, 3);
-      roboEyes.setIdleMode(false, 3, 2);
-      if (som) TOCAR_MOCHI(PIN_BUZZER, DORMINDO);
-      break;
-    case SENT_NEUTRO:
-    default:
-      roboEyes.setMood(DEFAULT);
-      roboEyes.setAutoblinker(true, 3, 2);
-      roboEyes.setIdleMode(true, 3, 2);
-      if (som) TOCAR_MOCHI(PIN_BUZZER, PENSANDO);
-      break;
+  void resetarAprendizado() {
+    memset(_q, 0, sizeof(_q));
+    memset(_visitas, 0, sizeof(_visitas));
+    vitoriasMochi = 0;
+    derrotasMochi = 0;
+    totalRallies  = 0;
+    rallyAtual    = 0;
+    recordeRally  = 0;
+    pontosMochi   = 0;
+    pontosRival   = 0;
+    epsilon       = 0.42f;
+    rivalWeakTop  = 0.50f;
+    rivalWeakBot  = 0.50f;
+    recompensaAcumulada = 0.0f;
+    dirtyNvs      = true;
+    salvarEmNvs(true);
+    iniciarNovaBola(true);
   }
-}
 
-Sentimento parseSentimento(const char* s) {
-  if (strcmp(s, "FELIZ") == 0) return SENT_FELIZ;
-  if (strcmp(s, "APAIXONADO") == 0) return SENT_APAIXONADO;
-  if (strcmp(s, "TRISTE") == 0) return SENT_TRISTE;
-  if (strcmp(s, "BRAVO") == 0) return SENT_BRAVO;
-  if (strcmp(s, "SURPRESO") == 0) return SENT_SURPRESO;
-  if (strcmp(s, "SONOLENTO") == 0) return SENT_SONOLENTO;
-  return SENT_NEUTRO;
-}
+  // Nivel consolidado de habilidade [1..10] derivado de experiencia + taxa de vitoria
+  uint8_t nivelHabilidade() const {
+    float expFactor = fminf(1.0f, (float)totalRallies / 140.0f);
+    uint32_t jogos = vitoriasMochi + derrotasMochi;
+    float winRate = (jogos > 0) ? ((float)vitoriasMochi / (float)jogos) : 0.4f;
+    float score = 0.65f * expFactor + 0.35f * winRate;
+    int lvl = 1 + (int)lroundf(score * 9.0f);
+    return (uint8_t)constrain(lvl, 1, 10);
+  }
 
-void atualizarLeds(uint32_t agora) {
-  uint8_t v = 0, a = 0, r = 0;
+  float taxaVitoriaPct() const {
+    uint32_t jogos = vitoriasMochi + derrotasMochi;
+    if (jogos == 0) return 0.0f;
+    return (100.0f * (float)vitoriasMochi) / (float)jogos;
+  }
 
-  if (otaEmAndamento) {
-    // Pulso alternado verde/amarelo durante download e gravacao OTA
-    bool fase = ((agora / 160) % 2) == 0;
-    v = fase ? 220 : 20;
-    a = fase ? 20 : 220;
-    r = 0;
-  } else {
-    switch (sentimentoAtual) {
-      case SENT_FELIZ:
-        v = ((agora / 220) % 2) ? 200 : 55;
-        break;
-      case SENT_APAIXONADO:
-        r = ((agora / 180) % 2) ? 210 : 50;
-        a = 40;
-        break;
-      case SENT_BRAVO:
-        r = ((agora / 130) % 2) ? 230 : 20;
-        break;
-      case SENT_SURPRESO:
-        v = 90; a = 210; r = 90;
-        break;
-      case SENT_SONOLENTO:
-        a = 20;
-        break;
-      case SENT_TRISTE:
-        a = 65; r = 35;
-        break;
-      default:
-        v = 35; a = 70;
-        break;
+  // Reforco externo positivo (ex.: usuario aperta botao D0 elogiando jogada)
+  void aplicarReforcoExterno(float bonus) {
+    recompensaAcumulada += bonus;
+    atualizarTD(_ultimoEstado, _ultimaAcao, bonus, _ultimoEstado, false);
+    dirtyNvs = true;
+  }
+
+  // Eventos retornados por tick (60 Hz) para acionar voz, olhos e LEDs sem bloquear
+  struct EventoTick {
+    bool rebatidaMochi   = false;
+    bool jogadaTatica    = false;
+    bool pontoMochi      = false;
+    bool pontoRival      = false;
+    bool vitoriaSet      = false;
+    bool derrotaSet      = false;
+    bool salvouNvs       = false;
+  };
+
+  EventoTick step(uint32_t agoraMs) {
+    EventoTick ev;
+
+    // 1. Previsao fisica da trajetoria com multiplas reflexoes
+    float interceptoY = preverInterceptoY();
+    float erroPercepcao = calcularRuidoPercepcao();
+    float alvoPercebidoY = constrain(interceptoY + erroPercepcao, ARENA_TOP, ARENA_BOT);
+
+    // 2. Codifica estado discreto atual e escolhe acao (epsilon-greedy + bonus UCB)
+    int estadoAtual = codificarEstado(alvoPercebidoY);
+    uint8_t acao = selecionarAcao(estadoAtual);
+
+    // 3. Executa movimento da raquete do Mochi conforme acao escolhida
+    moverRaqueteMochi(acao, alvoPercebidoY);
+
+    // 4. Move o Rival adaptativo (competitivo, mas com inercia e limite humano realista)
+    atualizarRival(agoraMs);
+
+    // 5. Atualiza fisica sub-pixel da bola
+    bx += vx;
+    by += vy;
+
+    // Reflexao nas bordas superior e inferior da arena
+    if (by <= ARENA_TOP) {
+      by = ARENA_TOP + (ARENA_TOP - by);
+      vy = fabsf(vy);
+    } else if (by >= ARENA_BOT) {
+      by = ARENA_BOT - (by - ARENA_BOT);
+      vy = -fabsf(vy);
+    }
+
+    // Recompensa continua (reward shaping) por alinhamento quando a bola vem
+    float recompensaPasso = 0.0f;
+    if (vx < 0.0f) {
+      float dist = fabsf(by - mochiY);
+      recompensaPasso += (dist <= PADDLE_HALF_H) ? 0.04f : -0.015f * fminf(dist, 6.0f);
+    }
+
+    bool terminal = false;
+
+    // Colisao com a raquete do Mochi (esquerda)
+    if (vx < 0.0f && bx <= (MOCHI_PADDLE_X + 1.5f) && bx >= (MOCHI_PADDLE_X - 1.5f)) {
+      float offset = (by - mochiY) / PADDLE_HALF_H; // [-1..+1]
+      if (fabsf(offset) <= 1.25f) {
+        bx = MOCHI_PADDLE_X + 1.6f;
+        float novaVelX = fminf(2.35f, fabsf(vx) * 1.035f + 0.02f);
+        vx = novaVelX;
+        // Angulo de retorno controlado pelo ponto de contato na raquete
+        vy = constrain(offset * 0.92f + ((float)random(-12, 13) * 0.01f), -1.15f, 1.15f);
+        if (fabsf(vy) < 0.18f) vy = (vy >= 0.0f) ? 0.24f : -0.24f;
+
+        rallyAtual++;
+        totalRallies++;
+        if (rallyAtual > recordeRally) recordeRally = rallyAtual;
+
+        recompensaPasso += 1.20f; // Recompensa clara por defender
+        ev.rebatidaMochi = true;
+
+        // Verifica se colocou a bola no lado oposto ao rival / ponto fraco do rival
+        float projecaoRivalY = preverYNoX(RIVAL_PADDLE_X);
+        float distRival = fabsf(projecaoRivalY - rivalY);
+        if (distRival >= 4.2f) {
+          recompensaPasso += 0.85f;
+          ev.jogadaTatica = true;
+        }
+        atualizarDecaimentoEpsilon();
+        dirtyNvs = true;
+      }
+    }
+
+    // Colisao com a raquete do Rival (direita)
+    if (vx > 0.0f && bx >= (RIVAL_PADDLE_X - 1.5f) && bx <= (RIVAL_PADDLE_X + 1.5f)) {
+      float offset = (by - rivalY) / PADDLE_HALF_H;
+      if (fabsf(offset) <= 1.20f) {
+        bx = RIVAL_PADDLE_X - 1.6f;
+        vx = -fminf(2.30f, fabsf(vx) * 1.025f);
+        vy = constrain(offset * 0.82f + ((float)random(-18, 19) * 0.01f), -1.10f, 1.10f);
+        if (fabsf(vy) < 0.16f) vy = (vy >= 0.0f) ? 0.22f : -0.22f;
+      }
+    }
+
+    // Ponto do Mochi (bola passou do Rival)
+    if (bx > 125.0f) {
+      pontosMochi++;
+      recompensaPasso += 5.00f;
+      ev.pontoMochi = true;
+      terminal = true;
+
+      // Atualiza modelo de fraqueza do oponente (onde o rival tomou o gol)
+      if (by < ARENA_MID_Y) {
+        rivalWeakTop = constrain(rivalWeakTop * 0.85f + 0.15f, 0.10f, 0.95f);
+        rivalWeakBot = constrain(rivalWeakBot * 0.92f, 0.10f, 0.95f);
+      } else {
+        rivalWeakBot = constrain(rivalWeakBot * 0.85f + 0.15f, 0.10f, 0.95f);
+        rivalWeakTop = constrain(rivalWeakTop * 0.92f, 0.10f, 0.95f);
+      }
+
+      if (pontosMochi >= PONTOS_POR_SET) {
+        vitoriasMochi++;
+        recompensaPasso += 8.00f;
+        ev.vitoriaSet = true;
+        pontosMochi = 0;
+        pontosRival = 0;
+        atualizarDecaimentoEpsilon();
+      }
+      dirtyNvs = true;
+      iniciarNovaBola(false);
+    }
+    // Ponto do Rival (bola passou do Mochi)
+    else if (bx < 2.0f) {
+      pontosRival++;
+      recompensaPasso -= 4.50f;
+      ev.pontoRival = true;
+      terminal = true;
+
+      if (pontosRival >= PONTOS_POR_SET) {
+        derrotasMochi++;
+        recompensaPasso -= 3.00f;
+        ev.derrotaSet = true;
+        pontosMochi = 0;
+        pontosRival = 0;
+        // Pequeno boost de exploracao apos derrota para descobrir contra-ataques
+        epsilon = fminf(0.26f, epsilon + 0.06f);
+      }
+      dirtyNvs = true;
+      iniciarNovaBola(true);
+    }
+
+    // 6. Atualizacao Q-Learning (TD-Update)
+    int proximoEstado = codificarEstado(preverInterceptoY());
+    atualizarTD(estadoAtual, acao, recompensaPasso, proximoEstado, terminal);
+    recompensaAcumulada += recompensaPasso;
+    _ultimoEstado = estadoAtual;
+    _ultimaAcao   = acao;
+
+    // 7. Persistencia segura em NVS (somente em transicoes de ponto/set ou a cada 30s)
+    if (dirtyNvs && (terminal || (agoraMs - _ultimoSaveNvsMs >= 30000UL))) {
+      if (salvarEmNvs(ev.vitoriaSet || ev.derrotaSet)) {
+        ev.salvouNvs = true;
+        _ultimoSaveNvsMs = agoraMs;
+      }
+    }
+
+    return ev;
+  }
+
+private:
+  Preferences* _prefs = nullptr;
+  float _q[AI_NUM_STATES][AI_NUM_ACTIONS];
+  uint16_t _visitas[AI_NUM_STATES][AI_NUM_ACTIONS];
+  int _ultimoEstado = 0;
+  uint8_t _ultimaAcao = ACAO_RASTREAR;
+  uint32_t _ultimoSaveNvsMs = 0;
+  float _rivalTargetY = ARENA_MID_Y;
+  uint32_t _rivalNextThinkMs = 0;
+
+  void carregarDeNvs() {
+    memset(_q, 0, sizeof(_q));
+    memset(_visitas, 0, sizeof(_visitas));
+    if (!_prefs) return;
+
+    size_t len = _prefs->getBytesLength("ai_blob");
+    if (len == sizeof(BlobPersistenciaAI)) {
+      BlobPersistenciaAI blob;
+      if (_prefs->getBytes("ai_blob", &blob, sizeof(blob)) == sizeof(blob) &&
+          blob.magic == AI_MAGIC_HEADER && blob.version == AI_BLOB_VER) {
+        vitoriasMochi = blob.vitoriasMochi;
+        derrotasMochi = blob.derrotasMochi;
+        totalRallies  = blob.totalRallies;
+        recordeRally  = blob.recordeRally;
+        epsilon       = constrain(blob.epsilon, 0.05f, 0.45f);
+        rivalWeakTop  = constrain(blob.rivalWeakTop, 0.10f, 0.95f);
+        rivalWeakBot  = constrain(blob.rivalWeakBot, 0.10f, 0.95f);
+        memcpy(_q, blob.qTable, sizeof(_q));
+        return;
+      }
+    }
+    // Inicializacao otimista suave para acelerar convergencia inicial sem vies rigido
+    for (int s = 0; s < AI_NUM_STATES; s++) {
+      _q[s][ACAO_RASTREAR] = 0.25f;
+      _q[s][ACAO_SPRINT]   = 0.20f;
     }
   }
 
-  analogWrite(PIN_LED_VERDE, v);
-  analogWrite(PIN_LED_AMARELO, a);
-  analogWrite(PIN_LED_VERMELHO, r);
+  bool salvarEmNvs(bool forcar) {
+    if (!_prefs) return false;
+    if (!forcar && !dirtyNvs) return false;
+
+    BlobPersistenciaAI blob;
+    blob.magic         = AI_MAGIC_HEADER;
+    blob.version       = AI_BLOB_VER;
+    blob.reserved      = 0;
+    blob.vitoriasMochi = vitoriasMochi;
+    blob.derrotasMochi = derrotasMochi;
+    blob.totalRallies  = totalRallies;
+    blob.recordeRally  = recordeRally;
+    blob.epsilon       = epsilon;
+    blob.rivalWeakTop  = rivalWeakTop;
+    blob.rivalWeakBot  = rivalWeakBot;
+    memcpy(blob.qTable, _q, sizeof(_q));
+
+    size_t written = _prefs->putBytes("ai_blob", &blob, sizeof(blob));
+    if (written == sizeof(blob)) {
+      dirtyNvs = false;
+      return true;
+    }
+    return false;
+  }
+
+  void atualizarDecaimentoEpsilon() {
+    float decaido = 0.42f * expf(-0.011f * (float)totalRallies);
+    epsilon = fmaxf(0.05f, decaido);
+  }
+
+  void iniciarNovaBola(bool sacarParaMochi) {
+    bx = 64.0f;
+    by = ARENA_MID_Y + ((float)random(-3, 4));
+    float speed = 1.25f + 0.03f * (float)nivelHabilidade();
+    vx = sacarParaMochi ? -speed : speed;
+    vy = ((random(0, 2) == 0) ? -1.0f : 1.0f) * (0.38f + (float)random(0, 35) * 0.01f);
+    rallyAtual = 0;
+  }
+
+  float calcularRuidoPercepcao() const {
+    // No inicio (0 ralis), erro de ate +-2.4 px; apos ~90 ralis, erro cai a zero
+    float maturidade = fminf(1.0f, (float)totalRallies / 90.0f);
+    float amp = (1.0f - maturidade) * 2.4f;
+    if (amp <= 0.05f) return 0.0f;
+    return ((float)random(-100, 101) / 100.0f) * amp;
+  }
+
+  // Simula trajetoria futura com reflexoes nas paredes superior e inferior
+  float preverInterceptoY() const {
+    if (vx >= 0.0f) {
+      // Quando a bola vai para o rival, retorna suavemente para a posicao estrategica central
+      return ARENA_MID_Y + (rivalWeakTop > rivalWeakBot ? 0.6f : -0.6f);
+    }
+    return preverYNoX(MOCHI_PADDLE_X + 1.5f);
+  }
+
+  float preverYNoX(float targetX) const {
+    float sx = bx;
+    float sy = by;
+    float svx = vx;
+    float svy = vy;
+    if (fabsf(svx) < 0.05f) return sy;
+
+    float dt = (targetX - sx) / svx;
+    if (dt <= 0.0f) return sy;
+
+    float projY = sy + svy * dt;
+    const float span = ARENA_BOT - ARENA_TOP;
+    if (span <= 0.1f) return ARENA_MID_Y;
+
+    // Reflexao analitica exata em O(1) (sem loop iterativo)
+    float rel = projY - ARENA_TOP;
+    float mod2 = fmodf(rel, 2.0f * span);
+    if (mod2 < 0.0f) mod2 += 2.0f * span;
+    if (mod2 > span) mod2 = 2.0f * span - mod2;
+    return ARENA_TOP + mod2;
+  }
+
+  int codificarEstado(float alvoY) const {
+    int xBin = (bx > 84.0f) ? 0 : ((bx > 44.0f) ? 1 : 2);
+
+    float dy = alvoY - mochiY;
+    int dyBin;
+    if      (dy < -4.2f) dyBin = 0;
+    else if (dy < -1.6f) dyBin = 1;
+    else if (dy <  0.0f) dyBin = 2;
+    else if (dy <  1.6f) dyBin = 3;
+    else if (dy <  4.2f) dyBin = 4;
+    else                 dyBin = 5;
+
+    int vyBin = (vy < -0.22f) ? 0 : ((vy > 0.22f) ? 2 : 1);
+
+    float rNorm = (rivalY - ARENA_TOP) / (ARENA_BOT - ARENA_TOP);
+    int rBin = constrain((int)(rNorm * 4.0f), 0, AI_RIVAL_BINS - 1);
+
+    int idx = (((xBin * AI_DY_BINS + dyBin) * AI_VY_BINS + vyBin) * AI_RIVAL_BINS) + rBin;
+    return constrain(idx, 0, AI_NUM_STATES - 1);
+  }
+
+  uint8_t selecionarAcao(int s) {
+    // Exploracao controlada (epsilon-greedy)
+    float r = (float)random(0, 10000) / 10000.0f;
+    if (r < epsilon) {
+      return (uint8_t)random(0, AI_NUM_ACTIONS);
+    }
+
+    // Explotacao com bonus leve de curiosidade (UCB) para acoes pouco testadas
+    uint32_t totalVisitasEstado = 1;
+    for (int a = 0; a < AI_NUM_ACTIONS; a++) {
+      totalVisitasEstado += _visitas[s][a];
+    }
+    float logN = logf((float)totalVisitasEstado);
+
+    uint8_t melhorAcao = ACAO_RASTREAR;
+    float melhorScore = -1e9f;
+    for (uint8_t a = 0; a < AI_NUM_ACTIONS; a++) {
+      float qVal = _q[s][a];
+      // Bias tatico aprendido pelo perfil de fraqueza do oponente
+      if (a == ACAO_MIRAR_TOPO) qVal += 0.15f * (rivalWeakTop - 0.5f);
+      if (a == ACAO_MIRAR_BASE) qVal += 0.15f * (rivalWeakBot - 0.5f);
+
+      float ucb = 0.08f * sqrtf(logN / (float)(_visitas[s][a] + 1));
+      float score = qVal + ucb;
+      if (score > melhorScore) {
+        melhorScore = score;
+        melhorAcao = a;
+      }
+    }
+    return melhorAcao;
+  }
+
+  void moverRaqueteMochi(uint8_t acao, float interceptoY) {
+    float alvoY = interceptoY;
+    float velMax = 0.65f + 0.055f * (float)nivelHabilidade(); // Evolui de 0.70 ate 1.20 px/tick
+
+    switch (acao) {
+      case ACAO_MANTER:
+        velMax *= 0.25f;
+        break;
+      case ACAO_RASTREAR:
+        alvoY = interceptoY;
+        break;
+      case ACAO_SPRINT:
+        alvoY = interceptoY;
+        velMax *= 1.30f;
+        break;
+      case ACAO_MIRAR_TOPO:
+        // Desloca o centro da raquete ligeiramente abaixo da bola para rebater para cima
+        alvoY = interceptoY + 1.45f;
+        velMax *= 1.15f;
+        break;
+      case ACAO_MIRAR_BASE:
+        // Desloca o centro da raquete ligeiramente acima da bola para rebater para baixo
+        alvoY = interceptoY - 1.45f;
+        velMax *= 1.15f;
+        break;
+    }
+
+    alvoY = constrain(alvoY, ARENA_TOP, ARENA_BOT);
+    float diff = alvoY - mochiY;
+    if (fabsf(diff) <= velMax) {
+      mochiY = alvoY;
+    } else {
+      mochiY += (diff > 0.0f) ? velMax : -velMax;
+    }
+    mochiY = constrain(mochiY, ARENA_TOP, ARENA_BOT);
+  }
+
+  void atualizarRival(uint32_t agoraMs) {
+    // O rival reage com pequeno atraso de percepcao (~90 ms) e velocidade limitada,
+    // tornando-se vencivel quando o Mochi aprende angulos taticos e velocidade!
+    if ((int32_t)(agoraMs - _rivalNextThinkMs) >= 0) {
+      _rivalNextThinkMs = agoraMs + 90UL;
+      if (vx > 0.0f) {
+        float proj = preverYNoX(RIVAL_PADDLE_X - 1.5f);
+        float ruido = ((float)random(-140, 141)) / 100.0f;
+        _rivalTargetY = constrain(proj + ruido, ARENA_TOP, ARENA_BOT);
+      } else {
+        _rivalTargetY = ARENA_MID_Y + ((float)random(-20, 21) * 0.1f);
+      }
+    }
+
+    float velRival = 0.54f; // Competitivo, porem inferior ao Mochi treinado (ate 1.56 px/tick)
+    float diff = _rivalTargetY - rivalY;
+    if (fabsf(diff) <= velRival) rivalY = _rivalTargetY;
+    else rivalY += (diff > 0.0f) ? velRival : -velRival;
+    rivalY = constrain(rivalY, ARENA_TOP, ARENA_BOT);
+  }
+
+  void atualizarTD(int s, uint8_t a, float r, int sNext, bool terminal) {
+    if (s < 0 || s >= AI_NUM_STATES || a >= AI_NUM_ACTIONS) return;
+    if (_visitas[s][a] < 65000U) _visitas[s][a]++;
+
+    float maxNextQ = 0.0f;
+    if (!terminal && sNext >= 0 && sNext < AI_NUM_STATES) {
+      maxNextQ = _q[sNext][0];
+      for (int k = 1; k < AI_NUM_ACTIONS; k++) {
+        if (_q[sNext][k] > maxNextQ) maxNextQ = _q[sNext][k];
+      }
+    }
+
+    float target = r + (terminal ? 0.0f : (gamma * maxNextQ));
+    float novoQ = _q[s][a] + alpha * (target - _q[s][a]);
+    _q[s][a] = constrain(novoQ, -15.0f, 25.0f);
+  }
+};
+
+// ==================== INSTANCIAS GLOBAIS ====================
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1, I2C_CLOCK_HZ, 100000UL);
+OledEyeCanvas eyeCanvas(display);
+RoboEyes<OledEyeCanvas> roboEyes(eyeCanvas);
+MochiAudioEngine audioMochi;
+PongRLAgent pongAI;
+Preferences prefs;
+WebServer webServer(80);
+
+SentimentoMochi sentimentoAtual = SENT_ANIMADO;
+char falaAtual[96] = "Mochi v" MOCHI_FW_VERSION " pronto!";
+int scrollFalaPx = 0;
+uint32_t ultimoScrollMs = 0;
+
+// Estado remoto opcional (Serial / Web)
+bool modoRemotoAtivo = false;
+uint32_t ultimoPacoteRemotoMs = 0;
+int remBx = 64, remBy = 47, remPy = 47, remScore = 0, remBest = 0;
+
+// Temporizadores nao bloqueantes
+uint32_t ultimoTickFisicaMs   = 0;
+uint32_t ultimoFrameOledMs    = 0;
+uint32_t proximaFalaEspontMs  = 0;
+uint32_t ultimoCheckOtaMs     = 0;
+uint32_t bootTimestampMs      = 0;
+bool bootValidadoOta          = false;
+bool otaEmAndamento           = false;
+uint8_t otaProgressoPct       = 0;
+char otaStatusTexto[32]       = "";
+
+// Serial RX buffer
+char rxBuf[RX_LINE_MAX];
+size_t rxLen = 0;
+
+// Botao D0
+bool btnEstadoAnterior = HIGH;
+uint32_t btnDebounceMs = 0;
+uint32_t btnPressionadoDesdeMs = 0;
+bool btnLongPressDisparado = false;
+
+// ==================== BANCOS DE FALAS ESPONTANEAS (PROGMEM) ====================
+static const char FALA_ESP_0[] PROGMEM = "Analisando angulos do rival...";
+static const char FALA_ESP_1[] PROGMEM = "Minha tabela Q esta afiada!";
+static const char FALA_ESP_2[] PROGMEM = "Ei Nicolas, olha esse reflexo!";
+static const char FALA_ESP_3[] PROGMEM = "Calculando ricochetes na arena!";
+static const char FALA_ESP_4[] PROGMEM = "Adoro jogar Spike-Pong!";
+static const char FALA_ESP_5[] PROGMEM = "Aprendendo cada jogada sua!";
+static const char FALA_ESP_6[] PROGMEM = "Mira no canto oposto ativada!";
+static const char FALA_ESP_7[] PROGMEM = "Bip-bop! Cerebro neural ativo!";
+static const char FALA_ESP_8[] PROGMEM = "Treinando para vencer todas!";
+static const char FALA_ESP_9[] PROGMEM = "Segure D0 3s para checar OTA!";
+
+static const char* const BANCO_FALAS_ESPONTANEAS[] PROGMEM = {
+  FALA_ESP_0, FALA_ESP_1, FALA_ESP_2, FALA_ESP_3, FALA_ESP_4,
+  FALA_ESP_5, FALA_ESP_6, FALA_ESP_7, FALA_ESP_8, FALA_ESP_9
+};
+static constexpr size_t NUM_FALAS_ESPONTANEAS = sizeof(BANCO_FALAS_ESPONTANEAS) / sizeof(BANCO_FALAS_ESPONTANEAS[0]);
+
+// ==================== UTILITARIOS DE TEXTO & HARDWARE ====================
+void sanitizarUtf8Oled(const char* src, char* dst, size_t dstSize) {
+  if (!dst || dstSize == 0) return;
+  if (!src) { dst[0] = '\0'; return; }
+  size_t j = 0;
+  for (size_t i = 0; src[i] != '\0' && j + 1 < dstSize; i++) {
+    uint8_t c = (uint8_t)src[i];
+    if (c < 0x80) {
+      if (c >= 0x20 && c <= 0x7E) dst[j++] = (char)c;
+    } else if (c == 0xC3 && src[i + 1] != '\0') {
+      uint8_t c2 = (uint8_t)src[++i];
+      char sub = '?';
+      switch (c2) {
+        case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: sub = 'a'; break;
+        case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: sub = 'A'; break;
+        case 0xA8: case 0xA9: case 0xAA: case 0xAB: sub = 'e'; break;
+        case 0x88: case 0x89: case 0x8A: case 0x8B: sub = 'E'; break;
+        case 0xAC: case 0xAD: case 0xAE: case 0xAF: sub = 'i'; break;
+        case 0x8C: case 0x8D: case 0x8E: case 0x8F: sub = 'I'; break;
+        case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: sub = 'o'; break;
+        case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: sub = 'O'; break;
+        case 0xB9: case 0xBA: case 0xBB: case 0xBC: sub = 'u'; break;
+        case 0x99: case 0x9A: case 0x9B: case 0x9C: sub = 'U'; break;
+        case 0xA7: sub = 'c'; break;
+        case 0x87: sub = 'C'; break;
+        default: sub = ' '; break;
+      }
+      dst[j++] = sub;
+    }
+  }
+  dst[j] = '\0';
 }
 
-void desenharFaixaInferiorSemPiscar() {
-  if (!oledOk) return;
+void setLedPwm(uint8_t pin, uint8_t duty) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  ledcWrite(pin, duty);
+#else
+  analogWrite(pin, duty);
+#endif
+}
 
+void atualizarLedsHumor(uint32_t agoraMs) {
+  if (otaEmAndamento) {
+    uint8_t pulso = (uint8_t)(128 + 127 * sinf((float)agoraMs * 0.01f));
+    setLedPwm(PIN_LED_VERDE, 0);
+    setLedPwm(PIN_LED_AMARELO, pulso);
+    setLedPwm(PIN_LED_VERMELHO, 0);
+    return;
+  }
+
+  uint8_t v = 0, a = 0, r = 0;
+  MochiAudioEngine::ledsDoSentimento(sentimentoAtual, v, a, r);
+
+  // Modulacao suave de respiracao para dar vida sem incomodar
+  float onda = 0.78f + 0.22f * sinf((float)agoraMs * 0.0045f);
+  setLedPwm(PIN_LED_VERDE,    (uint8_t)(v * onda));
+  setLedPwm(PIN_LED_AMARELO,  (uint8_t)(a * onda));
+  setLedPwm(PIN_LED_VERMELHO, (uint8_t)(r * onda));
+}
+
+// ==================== EXPRESSAO, VOZ & SENTIMENTOS ====================
+void definirFala(const char* textoUtf8, bool vocalizar, SentimentoMochi tomVoz) {
+  char limpo[96];
+  sanitizarUtf8Oled(textoUtf8, limpo, sizeof(limpo));
+  if (limpo[0] == '\0') return;
+
+  strncpy(falaAtual, limpo, sizeof(falaAtual) - 1);
+  falaAtual[sizeof(falaAtual) - 1] = '\0';
+  scrollFalaPx = 0;
+  ultimoScrollMs = millis() + 700UL; // Pausa inicial antes de rolar texto longo
+
+  if (vocalizar) {
+    audioMochi.vocalizarFala(tomVoz, falaAtual);
+  }
+}
+
+void aplicarSentimento(SentimentoMochi s, const char* novaFala, bool tocarMelodia, bool animarOlhos) {
+  if (s >= SENT_TOTAL_COUNT) s = SENT_NEUTRO;
+  bool mudou = (s != sentimentoAtual);
+  sentimentoAtual = s;
+
+  if (novaFala && novaFala[0] != '\0') {
+    definirFala(novaFala, !tocarMelodia, s);
+  }
+
+  if (tocarMelodia) {
+    audioMochi.tocarSentimento(s);
+  }
+
+  if (!mudou && !animarOlhos) return;
+
+  // Configura olhos no RoboEyes (restritos a 0..39 via OledEyeCanvas)
+  roboEyes.setWidth(28, 28);
+  roboEyes.setHeight(24, 24);
+  roboEyes.setBorderradius(6, 6);
+  roboEyes.setCuriosity(false);
+  roboEyes.setHFlicker(false, 0);
+  roboEyes.setVFlicker(false, 0);
+  roboEyes.setAutoblinker(true, 3, 2);
+  roboEyes.setIdleMode(true, 2, 2);
+
+  switch (s) {
+    case SENT_FELIZ:
+    case SENT_SURPRESA_BOA:
+    case SENT_GRATO:
+      roboEyes.setMood(HAPPY);
+      if (animarOlhos) roboEyes.anim_laugh();
+      break;
+
+    case SENT_EUFORICO:
+    case SENT_VITORIOSO:
+    case SENT_ORGULHOSO:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setWidth(30, 30);
+      roboEyes.setHeight(26, 26);
+      if (animarOlhos) roboEyes.anim_laugh();
+      break;
+
+    case SENT_APAIXONADO:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setCuriosity(true);
+      break;
+
+    case SENT_ANIMADO:
+    case SENT_BRINCALHAO:
+    case SENT_CONFIANTE:
+      roboEyes.setMood(HAPPY);
+      roboEyes.setCuriosity(true);
+      break;
+
+    case SENT_CURIOSO:
+    case SENT_ESTRATEGICO:
+    case SENT_PENSATIVO:
+      roboEyes.setMood(DEFAULT);
+      roboEyes.setCuriosity(true);
+      roboEyes.setPosition(E);
+      break;
+
+    case SENT_FOCADO:
+      roboEyes.setMood(DEFAULT);
+      roboEyes.setHeight(20, 20);
+      roboEyes.setIdleMode(false, 0, 0);
+      break;
+
+    case SENT_SURPRESO:
+    case SENT_ASSUSTADO:
+      roboEyes.setMood(DEFAULT);
+      roboEyes.setWidth(31, 31);
+      roboEyes.setHeight(31, 31);
+      if (animarOlhos) roboEyes.anim_confused();
+      break;
+
+    case SENT_CONFUSO:
+      roboEyes.setMood(DEFAULT);
+      if (animarOlhos) roboEyes.anim_confused();
+      break;
+
+    case SENT_TRISTE:
+    case SENT_DECEPCIONADO:
+      roboEyes.setMood(TIRED);
+      roboEyes.setPosition(S);
+      break;
+
+    case SENT_BRAVO:
+    case SENT_IRRITADO:
+      roboEyes.setMood(ANGRY);
+      break;
+
+    case SENT_SONOLENTO:
+    case SENT_ENTEDIADO:
+      roboEyes.setMood(TIRED);
+      roboEyes.setHeight(14, 14);
+      break;
+
+    default:
+      roboEyes.setMood(DEFAULT);
+      break;
+  }
+}
+
+void dispararFalaEspontanea(uint32_t agoraMs) {
+  if (otaEmAndamento) return;
+
+  char msg[96];
+  uint8_t escolha = (uint8_t)random(0, NUM_FALAS_ESPONTANEAS + 4);
+  SentimentoMochi humorFala = SENT_CURIOSO;
+
+  if (escolha < NUM_FALAS_ESPONTANEAS) {
+    const char* ptr = (const char*)pgm_read_ptr(&BANCO_FALAS_ESPONTANEAS[escolha]);
+    strncpy_P(msg, ptr, sizeof(msg) - 1);
+    msg[sizeof(msg) - 1] = '\0';
+
+    static const SentimentoMochi humoresBanco[] = {
+      SENT_ESTRATEGICO, SENT_CONFIANTE, SENT_ANIMADO, SENT_FOCADO, SENT_FELIZ,
+      SENT_CURIOSO, SENT_BRINCALHAO, SENT_EUFORICO, SENT_ORGULHOSO, SENT_PENSATIVO
+    };
+    humorFala = humoresBanco[escolha % 10];
+  } else if (escolha == NUM_FALAS_ESPONTANEAS) {
+    snprintf(msg, sizeof(msg), "IA Nv.%u | Win %.0f%% (%luV/%luD)",
+             pongAI.nivelHabilidade(), pongAI.taxaVitoriaPct(),
+             (unsigned long)pongAI.vitoriasMochi, (unsigned long)pongAI.derrotasMochi);
+    humorFala = (pongAI.vitoriasMochi >= pongAI.derrotasMochi) ? SENT_ORGULHOSO : SENT_PENSATIVO;
+  } else if (escolha == NUM_FALAS_ESPONTANEAS + 1) {
+    const char* lado = (pongAI.rivalWeakTop >= pongAI.rivalWeakBot) ? "TOPO" : "BASE";
+    snprintf(msg, sizeof(msg), "Fraqueza do rival: %s! Explor %.0f%%",
+             lado, pongAI.epsilon * 100.0f);
+    humorFala = SENT_ESTRATEGICO;
+  } else if (escolha == NUM_FALAS_ESPONTANEAS + 2) {
+    snprintf(msg, sizeof(msg), "Recorde rally: %lu | Total: %lu",
+             (unsigned long)pongAI.recordeRally, (unsigned long)pongAI.totalRallies);
+    humorFala = SENT_ANIMADO;
+  } else {
+    snprintf(msg, sizeof(msg), "Placar %u x %u | FW v%s",
+             pongAI.pontosMochi, pongAI.pontosRival, MOCHI_FW_VERSION);
+    humorFala = SENT_BRINCALHAO;
+  }
+
+  aplicarSentimento(humorFala, msg, false, false);
+  proximaFalaEspontMs = agoraMs + (uint32_t)random(5500, 9500);
+}
+
+// ==================== RENDERIZACAO OLED ZERO-FLICKER ====================
+void desenharZonaInferior(uint32_t agoraMs) {
+  // Limpa apenas a faixa inferior (40..63), preservando olhos em 0..39
   display.fillRect(0, EYES_ZONE_H, SCREEN_WIDTH, SCREEN_HEIGHT - EYES_ZONE_H, SSD1306_BLACK);
   display.drawFastHLine(0, EYES_ZONE_H, SCREEN_WIDTH, SSD1306_WHITE);
 
   if (otaEmAndamento) {
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
-    display.setCursor(0, 42);
-    display.printf("OTA %d%% v%s", otaProgressoPct, otaUltimaVersaoRemota.c_str());
-
-    // Barra de progresso (y = 51..56)
-    display.drawRect(0, 51, 128, 6, SSD1306_WHITE);
-    int fillW = map(constrain(otaProgressoPct, 0, 100), 0, 100, 0, 124);
-    if (fillW > 0) {
-      display.fillRect(2, 53, fillW, 2, SSD1306_WHITE);
-    }
-
-    display.setCursor(0, 58);
-    display.printf("%.21s", falaAtual);
+    display.setCursor(2, 43);
+    display.printf("OTA %u%% %s", otaProgressoPct, otaStatusTexto);
+    display.drawRect(2, 54, 124, 8, SSD1306_WHITE);
+    int barW = (int)((120UL * otaProgressoPct) / 100UL);
+    if (barW > 0) display.fillRect(4, 56, barW, 4, SSD1306_WHITE);
     return;
   }
 
-  // Arena Spike-Pong na faixa 41..54
-  display.fillRect(3, py - 4, 2, 9, SSD1306_WHITE);
-  display.fillCircle(bx, by, 2, SSD1306_WHITE);
+  bool usarRemoto = modoRemotoAtivo && ((agoraMs - ultimoPacoteRemotoMs) < REMOTE_TIMEOUT_MS);
 
+  if (usarRemoto) {
+    display.fillRect(4, remPy - 2, 2, 5, SSD1306_WHITE);
+    display.fillCircle(remBx, remBy, 1, SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(16, 43);
+    display.printf("REM P:%d B:%d", remScore, remBest);
+  } else {
+    // Raquete do Mochi (esquerda x=5) e Rival (direita x=122)
+    int mY = (int)lroundf(pongAI.mochiY);
+    int rY = (int)lroundf(pongAI.rivalY);
+    int bX = (int)lroundf(pongAI.bx);
+    int bY = (int)lroundf(pongAI.by);
+
+    display.fillRect((int)MOCHI_PADDLE_X, mY - 2, 2, 5, SSD1306_WHITE);
+    display.fillRect((int)RIVAL_PADDLE_X, rY - 2, 2, 5, SSD1306_WHITE);
+    display.fillRect(bX - 1, bY - 1, 2, 2, SSD1306_WHITE);
+
+    // HUD discreto na linha superior da arena (sem atrapalhar a bola)
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(24, 42);
+    char netTag = (WiFi.status() == WL_CONNECTED) ? 'W' : 'A';
+    display.printf("M:%u R:%u V:%lu N%u%c",
+                   pongAI.pontosMochi,
+                   pongAI.pontosRival,
+                   (unsigned long)pongAI.vitoriasMochi,
+                   pongAI.nivelHabilidade(),
+                   netTag);
+  }
+
+  // Faixa de fala/pensamento na base (y = 55..63) com rolagem horizontal suave
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(11, 42);
-  char netTag = (WiFi.status() == WL_CONNECTED) ? 'W' : 'A';
-  display.printf("P:%d B:%d [%c] v%s", score, bestScore, netTag, MOCHI_FW_VERSION);
+  display.setTextWrap(false);
 
-  display.setCursor(0, 55);
-  display.printf("%.21s", falaAtual);
-}
-
-void renderizarFrameOled() {
-  if (!oledOk) return;
-  roboEyes.update();
-  desenharFaixaInferiorSemPiscar();
-  display.display();
-}
-
-void atualizarTelaOtaImediata(int pct, const char* msg) {
-  otaProgressoPct = constrain(pct, 0, 100);
-  if (msg && msg[0] != '\0') {
-    snprintf(falaAtual, sizeof(falaAtual), "%s", msg);
-  }
-  atualizarLeds(millis());
-  renderizarFrameOled();
-}
-
-// ==================== SPIKE-PONG AUTONOMO ====================
-void passoJogoAutonomo() {
-  bx += vx;
-  by += vy;
-  if (bx >= SCREEN_WIDTH - 4) vx = -abs(vx);
-  if (bx <= 8) {
-    vx = abs(vx);
-    if (abs(by - py) <= 8) {
-      score++;
-      if (score > bestScore) bestScore = score;
-      tocarSom(1046, 35);
-      aplicarSentimento(SENT_FELIZ, "Ponto no Pong!", false);
-    } else {
-      ep++;
-      score = 0;
-      tocarSom(240, 85);
-      aplicarSentimento(SENT_TRISTE, "Errei... novo ep", false);
+  int textLen = (int)strlen(falaAtual);
+  int textWidthPx = textLen * 6;
+  if (textWidthPx <= SCREEN_WIDTH) {
+    display.setCursor(0, 55);
+    display.print(falaAtual);
+  } else {
+    if ((int32_t)(agoraMs - ultimoScrollMs) >= 45L) {
+      ultimoScrollMs = agoraMs;
+      scrollFalaPx++;
+      if (scrollFalaPx > textWidthPx + 24) {
+        scrollFalaPx = -SCREEN_WIDTH;
+      }
     }
+    display.setCursor(-scrollFalaPx, 55);
+    display.print(falaAtual);
   }
-  if (by <= EYES_ZONE_H + 3) { by = EYES_ZONE_H + 3; vy = abs(vy); }
-  if (by >= SCREEN_HEIGHT - 12) { by = SCREEN_HEIGHT - 12; vy = -abs(vy); }
-
-  if (py < by) py++;
-  else if (py > by) py--;
 }
 
-// ==================== PARSER JSON MINIMO (SEM ARDUINOJSON) ====================
-// Evita conflito de macro 'N' do ArduinoJson com FluxGarage_RoboEyes.h
-bool extrairCampoJsonString(const String& json, const char* chave, String& out) {
-  String padrao = String("\"") + chave + "\"";
-  int keyPos = json.indexOf(padrao);
-  if (keyPos < 0) return false;
-
-  int colonPos = json.indexOf(':', keyPos + padrao.length());
-  if (colonPos < 0) return false;
-
-  int p = colonPos + 1;
-  while (p < (int)json.length() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) {
-    p++;
-  }
-  if (p >= (int)json.length() || json[p] != '"') return false;
-  p++;
-
-  String result = "";
-  while (p < (int)json.length()) {
-    char c = json[p++];
-    if (c == '\\' && p < (int)json.length()) {
-      char esc = json[p++];
-      if (esc == '"' || esc == '\\' || esc == '/') result += esc;
-    } else if (c == '"') {
-      out = result;
-      return true;
-    } else {
-      result += c;
-    }
-  }
-  return false;
-}
-
-bool extrairCampoJsonLong(const String& json, const char* chave, long& out) {
-  String padrao = String("\"") + chave + "\"";
-  int keyPos = json.indexOf(padrao);
-  if (keyPos < 0) return false;
-
-  int colonPos = json.indexOf(':', keyPos + padrao.length());
-  if (colonPos < 0) return false;
-
-  int p = colonPos + 1;
-  while (p < (int)json.length() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) {
-    p++;
-  }
-  int start = p;
-  if (p < (int)json.length() && (json[p] == '-' || json[p] == '+')) p++;
-  while (p < (int)json.length() && isDigit(json[p])) p++;
-  if (p == start) return false;
-
-  out = json.substring(start, p).toInt();
+// ==================== OTA SEGURO COM SHA-256 & ROLLBACK ====================
+bool extrairJsonString(const String &json, const char* key, char* out, size_t outSize) {
+  if (!out || outSize == 0) return false;
+  out[0] = '\0';
+  String pattern = String("\"") + key + "\"";
+  int kPos = json.indexOf(pattern);
+  if (kPos < 0) return false;
+  int colon = json.indexOf(':', kPos + pattern.length());
+  if (colon < 0) return false;
+  int q1 = json.indexOf('"', colon + 1);
+  if (q1 < 0) return false;
+  int q2 = json.indexOf('"', q1 + 1);
+  if (q2 <= q1) return false;
+  String val = json.substring(q1 + 1, q2);
+  val.trim();
+  strncpy(out, val.c_str(), outSize - 1);
+  out[outSize - 1] = '\0';
   return true;
 }
 
-// Extrai a URL da API de um asset especifico na resposta de /releases/latest (repo privado)
-bool extrairAssetApiUrlGithub(const String& releaseJson, const char* assetName, String& assetApiUrl) {
-  String namePattern = String("\"name\":\"") + assetName + "\"";
-  int namePos = releaseJson.indexOf(namePattern);
-  if (namePos < 0) {
-    namePattern = String("\"name\": \"") + assetName + "\"";
-    namePos = releaseJson.indexOf(namePattern);
-  }
-  if (namePos < 0) return false;
-
-  // Procura "url": "https://api.github.com/repos/.../releases/assets/..." antes de "name"
-  int searchStart = max(0, namePos - 450);
-  String janela = releaseJson.substring(searchStart, namePos);
-  int urlKey = janela.lastIndexOf("\"url\"");
-  if (urlKey < 0) return false;
-
-  String sub = janela.substring(urlKey);
-  return extrairCampoJsonString(sub, "url", assetApiUrl);
-}
-
-// Compara versoes SemVer "MAJOR.MINOR.PATCH":
-// Retorna > 0 se vRemota > vLocal, 0 se iguais, < 0 se vRemota < vLocal
-int compararSemver(const String& vRemota, const String& vLocal) {
-  String r = vRemota;
-  String l = vLocal;
-  r.trim(); l.trim();
-  if (r.startsWith("v") || r.startsWith("V")) r.remove(0, 1);
-  if (l.startsWith("v") || l.startsWith("V")) l.remove(0, 1);
-
-  int rMaj = 0, rMin = 0, rPat = 0;
-  int lMaj = 0, lMin = 0, lPat = 0;
-  sscanf(r.c_str(), "%d.%d.%d", &rMaj, &rMin, &rPat);
-  sscanf(l.c_str(), "%d.%d.%d", &lMaj, &lMin, &lPat);
-
-  if (rMaj != lMaj) return (rMaj > lMaj) ? 1 : -1;
-  if (rMin != lMin) return (rMin > lMin) ? 1 : -1;
-  if (rPat != lPat) return (rPat > lPat) ? 1 : -1;
+int compararSemVer(const char* vNova, const char* vAtual) {
+  int majA = 0, minA = 0, patA = 0;
+  int majB = 0, minB = 0, patB = 0;
+  sscanf(vNova,  "%d.%d.%d", &majA, &minA, &patA);
+  sscanf(vAtual, "%d.%d.%d", &majB, &minB, &patB);
+  if (majA != majB) return (majA > majB) ? 1 : -1;
+  if (minA != minB) return (minA > minB) ? 1 : -1;
+  if (patA != patB) return (patA > patB) ? 1 : -1;
   return 0;
 }
 
-String bytesParaHexMinusculo(const uint8_t* data, size_t len) {
-  static const char hexChars[] = "0123456789abcdef";
-  String s;
-  s.reserve(len * 2);
-  for (size_t i = 0; i < len; i++) {
-    s += hexChars[(data[i] >> 4) & 0x0F];
-    s += hexChars[data[i] & 0x0F];
-  }
-  return s;
+void renderizarProgressoOtaImediato(uint8_t pct, const char* st) {
+  otaProgressoPct = pct;
+  strncpy(otaStatusTexto, st, sizeof(otaStatusTexto) - 1);
+  otaStatusTexto[sizeof(otaStatusTexto) - 1] = '\0';
+  uint32_t agora = millis();
+  atualizarLedsHumor(agora);
+  roboEyes.update();
+  desenharZonaInferior(agora);
+  display.display();
 }
 
-// ==================== PERSISTENCIA NVS E ROLLBACK SEGURO ====================
-void carregarConfiguracoesNvs() {
-  prefs.begin("mochi_ota", true);
-  cfgWifiSsid       = prefs.getString("wifi_ssid", DEFAULT_WIFI_SSID);
-  cfgWifiPass       = prefs.getString("wifi_pass", DEFAULT_WIFI_PASS);
-  cfgOtaUrl         = prefs.getString("ota_url", DEFAULT_OTA_URL);
-  cfgOtaToken       = prefs.getString("ota_token", DEFAULT_OTA_TOKEN);
-  cfgAutoOta        = prefs.getBool("auto_ota", DEFAULT_AUTO_OTA);
-  cfgOtaIntervalMin = prefs.getUInt("ota_min", DEFAULT_OTA_MIN);
-  prefs.end();
-
-  if (cfgOtaIntervalMin < 1) cfgOtaIntervalMin = 1;
-}
-
-void salvarConfiguracoesNvs() {
-  prefs.begin("mochi_ota", false);
-  prefs.putString("wifi_ssid", cfgWifiSsid);
-  prefs.putString("wifi_pass", cfgWifiPass);
-  prefs.putString("ota_url", cfgOtaUrl);
-  prefs.putString("ota_token", cfgOtaToken);
-  prefs.putBool("auto_ota", cfgAutoOta);
-  prefs.putUInt("ota_min", cfgOtaIntervalMin);
-  prefs.end();
-}
-
-void forcarRollbackParaParticaoAnterior(const esp_partition_t* running, esp_ota_img_states_t otaState, esp_err_t stateErr) {
-  Serial.println("[OTA][ROLLBACK] Iniciando reversao para firmware anterior...");
-  prefs.begin("mochi_ota", false);
-  prefs.remove("pending_ver");
-  prefs.putUInt("boot_tries", 0);
-  prefs.end();
-
-  if (stateErr == ESP_OK && otaState == ESP_OTA_IMG_PENDING_VERIFY) {
-    esp_ota_mark_app_invalid_rollback_and_reboot();
-  }
-
-  const esp_partition_t* fallbackPart = esp_ota_get_next_update_partition(running);
-  if (fallbackPart != nullptr && esp_ota_set_boot_partition(fallbackPart) == ESP_OK) {
-    Serial.printf("[OTA][ROLLBACK] Particao de boot restaurada para: %s\n", fallbackPart->label);
-    delay(300);
-    ESP.restart();
-  } else {
-    Serial.println("[OTA][ROLLBACK][ERRO] Nenhuma particao valida anterior encontrada!");
-  }
-}
-
-void validarPosBootERollback() {
-  const esp_partition_t* running = esp_ota_get_running_partition();
-  if (running != nullptr) {
-    particaoAtivaLabel = String(running->label);
-  }
-
-  esp_ota_img_states_t otaState = ESP_OTA_IMG_UNDEFINED;
-  esp_err_t stateErr = (running != nullptr)
-      ? esp_ota_get_state_partition(running, &otaState)
-      : ESP_ERR_INVALID_ARG;
-
-  prefs.begin("mochi_ota", false);
-  String pendingVer = prefs.getString("pending_ver", "");
-  uint32_t bootTries = prefs.getUInt("boot_tries", 0);
-
-  bool aguardandoConfirmacao = (pendingVer.length() > 0) ||
-                               (stateErr == ESP_OK && otaState == ESP_OTA_IMG_PENDING_VERIFY);
-
-  if (aguardandoConfirmacao) {
-    bootTries++;
-    prefs.putUInt("boot_tries", bootTries);
-    prefs.end();
-
-    Serial.printf("[OTA][BOOT] Verificando nova build v%s (tentativa %u/2, particao=%s)...\n",
-                  MOCHI_FW_VERSION, bootTries, particaoAtivaLabel.c_str());
-
-    if (bootTries > 2) {
-      Serial.println("[OTA][BOOT] Limite de falhas atingido antes da confirmacao!");
-      forcarRollbackParaParticaoAnterior(running, otaState, stateErr);
-      return;
-    }
-
-    // Auto-teste de integridade do hardware e memoria
-    bool heapOk = (ESP.getFreeHeap() >= 45000U);
-    if (!oledOk || !heapOk) {
-      Serial.printf("[OTA][BOOT][FALHA] Auto-teste reprovado (oledOk=%d, freeHeap=%u)\n",
-                    oledOk ? 1 : 0, ESP.getFreeHeap());
-      forcarRollbackParaParticaoAnterior(running, otaState, stateErr);
-      return;
-    }
-
-    if (stateErr == ESP_OK && otaState == ESP_OTA_IMG_PENDING_VERIFY) {
-      esp_ota_mark_app_valid_cancel_rollback();
-    }
-
-    prefs.begin("mochi_ota", false);
-    prefs.remove("pending_ver");
-    prefs.putUInt("boot_tries", 0);
-    prefs.end();
-
-    rollbackConfirmado = true;
-    otaStatusTexto = "Atualizado p/ v" MOCHI_FW_VERSION " (OK)";
-    Serial.printf("[OTA][BOOT][OK] Firmware v%s validado e marcado como estavel!\n", MOCHI_FW_VERSION);
-  } else {
-    prefs.end();
-    rollbackConfirmado = true;
-    Serial.printf("[BOOT] Firmware v%s ativo na particao %s (heap livre: %u bytes)\n",
-                  MOCHI_FW_VERSION, particaoAtivaLabel.c_str(), ESP.getFreeHeap());
-  }
-}
-
-// ==================== DOWNLOAD HTTPS + VERIFICACAO SHA-256 + FLASH OTA ====================
-bool baixarTextoHttps(const String& url, const String& token, const char* acceptHeader, String& outPayload) {
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(15000);
-
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setRedirectLimit(6);
-  http.setTimeout(15000);
-  http.setUserAgent("Mochi-ESP32-OTA/" MOCHI_FW_VERSION);
-
-  if (!http.begin(client, url)) {
-    Serial.println("[OTA][HTTP] Falha ao iniciar conexao TLS.");
+bool verificarEExecutarOta(bool forcar) {
+  if (otaEmAndamento) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    aplicarSentimento(SENT_TRISTE, "Sem Wi-Fi para OTA", true, false);
     return false;
   }
 
-  if (token.length() > 0) {
-    http.addHeader("Authorization", "Bearer " + token);
-  }
-  if (acceptHeader && acceptHeader[0] != '\0') {
-    http.addHeader("Accept", acceptHeader);
+  otaEmAndamento = true;
+  renderizarProgressoOtaImediato(5, "Checando...");
+
+  WiFiClientSecure client;
+  client.setInsecure(); // GitHub Releases redireciona CDN; integridade garantida pelo SHA-256
+
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(12000);
+
+  if (!http.begin(client, OTA_VERSION_URL)) {
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_IRRITADO, "Falha URL OTA", true, false);
+    return false;
   }
 
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
-    Serial.printf("[OTA][HTTP] Erro GET %s -> HTTP %d\n", url.c_str(), code);
     http.end();
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_DECEPCIONADO, "OTA sem release", true, false);
     return false;
   }
 
-  outPayload = http.getString();
+  String payload = http.getString();
   http.end();
-  return outPayload.length() > 0;
-}
 
-// Resolve redirect 302 da API do GitHub para S3 sem reenviar Authorization header
-bool resolverUrlFinalAssetPrivado(const String& apiAssetUrl, const String& token, String& finalSignedUrl) {
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(15000);
-
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  http.setTimeout(15000);
-  http.setUserAgent("Mochi-ESP32-OTA/" MOCHI_FW_VERSION);
-
-  const char* headerKeys[] = {"Location"};
-  http.collectHeaders(headerKeys, 1);
-
-  if (!http.begin(client, apiAssetUrl)) return false;
-  http.addHeader("Authorization", "Bearer " + token);
-  http.addHeader("Accept", "application/octet-stream");
-
-  int code = http.GET();
-  if (code == HTTP_CODE_MOVED_PERMANENTLY || code == HTTP_CODE_FOUND ||
-      code == HTTP_CODE_TEMPORARY_REDIRECT || code == 308) {
-    finalSignedUrl = http.header("Location");
-    http.end();
-    return finalSignedUrl.startsWith("https://");
-  }
-
-  http.end();
-  return false;
-}
-
-bool baixarEGravarBinarioOta(const String& binUrl, const String& expectedSha256, long expectedSize) {
-  const esp_partition_t* nextPart = esp_ota_get_next_update_partition(nullptr);
-  if (nextPart == nullptr) {
-    otaStatusTexto = "Erro: particao sem OTA";
-    Serial.println("[OTA][ERRO] Tabela de particao atual nao possui slot OTA! Grave com PartitionScheme=min_spiffs.");
-    return false;
-  }
-  Serial.printf("[OTA] Particao destino: %s (max %u bytes)\n", nextPart->label, nextPart->size);
-
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(20000);
-
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setRedirectLimit(6);
-  http.setTimeout(20000);
-  http.setUserAgent("Mochi-ESP32-OTA/" MOCHI_FW_VERSION);
-
-  if (!http.begin(client, binUrl)) {
-    otaStatusTexto = "Erro TLS no download";
-    Serial.println("[OTA][ERRO] Falha ao iniciar download HTTPS do binario.");
+  char novaVersao[24];
+  char binUrl[256];
+  char shaEsperado[68];
+  if (!extrairJsonString(payload, "version", novaVersao, sizeof(novaVersao)) ||
+      !extrairJsonString(payload, "url", binUrl, sizeof(binUrl)) ||
+      !extrairJsonString(payload, "sha256", shaEsperado, sizeof(shaEsperado))) {
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_CONFUSO, "JSON OTA invalido", true, false);
     return false;
   }
 
-  int httpCode = http.GET();
-  if (httpCode != HTTP_CODE_OK) {
-    otaStatusTexto = "Erro HTTP " + String(httpCode);
-    Serial.printf("[OTA][ERRO] Download .bin retornou HTTP %d\n", httpCode);
-    http.end();
+  if (!forcar && compararSemVer(novaVersao, MOCHI_FW_VERSION) <= 0) {
+    otaEmAndamento = false;
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Ja na v%s!", MOCHI_FW_VERSION);
+    aplicarSentimento(SENT_FELIZ, msg, true, false);
     return false;
   }
 
-  int contentLength = http.getSize();
-  if (contentLength <= 0 && expectedSize > 0) {
-    contentLength = (int)expectedSize;
-  }
-  if (contentLength <= 0) {
-    otaStatusTexto = "Erro: tamanho invalido";
-    Serial.println("[OTA][ERRO] Content-Length invalido ou zero.");
-    http.end();
-    return false;
-  }
-  if (expectedSize > 0 && contentLength != expectedSize) {
-    otaStatusTexto = "Erro: tamanho diverge";
-    Serial.printf("[OTA][ERRO] Tamanho HTTP (%d) != manifesto (%ld)\n", contentLength, expectedSize);
-    http.end();
-    return false;
-  }
-  if ((size_t)contentLength > nextPart->size) {
-    otaStatusTexto = "Erro: .bin maior que slot";
-    Serial.printf("[OTA][ERRO] Binario (%d B) excede particao (%u B)\n", contentLength, nextPart->size);
-    http.end();
+  // Salva IA antes de baixar novo firmware
+  pongAI.dirtyNvs = true;
+  renderizarProgressoOtaImediato(15, novaVersao);
+
+  HTTPClient httpBin;
+  httpBin.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  httpBin.setTimeout(20000);
+  if (!httpBin.begin(client, binUrl)) {
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_BRAVO, "Erro abrir .bin", true, false);
     return false;
   }
 
-  if (!Update.begin((size_t)contentLength, U_FLASH)) {
-    otaStatusTexto = "Erro Update.begin";
-    Serial.printf("[OTA][ERRO] Update.begin falhou: %s\n", Update.errorString());
-    http.end();
+  int binCode = httpBin.GET();
+  int totalLen = httpBin.getSize();
+  if (binCode != HTTP_CODE_OK || totalLen <= 10000) {
+    httpBin.end();
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_BRAVO, "Binario invalido", true, false);
     return false;
   }
 
+  if (!Update.begin((size_t)totalLen, U_FLASH)) {
+    httpBin.end();
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_BRAVO, "Sem espaco OTA", true, false);
+    return false;
+  }
+
+  WiFiClient* stream = httpBin.getStreamPtr();
   mbedtls_sha256_context shaCtx;
   mbedtls_sha256_init(&shaCtx);
   mbedtls_sha256_starts(&shaCtx, 0);
 
-  WiFiClient* stream = http.getStreamPtr();
   uint8_t buf[1024];
-  size_t totalGravado = 0;
-  int ultimoPctExibido = -1;
+  size_t lidoTotal = 0;
+  uint32_t ultimoRenderMs = 0;
   uint32_t ultimoDadoMs = millis();
 
-  while (http.connected() && totalGravado < (size_t)contentLength) {
-    size_t disponivel = stream->available();
-    if (disponivel > 0) {
-      size_t paraLer = min(disponivel, sizeof(buf));
-      int lidos = stream->readBytes(buf, paraLer);
-      if (lidos > 0) {
+  while (httpBin.connected() && lidoTotal < (size_t)totalLen) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t toRead = (avail > sizeof(buf)) ? sizeof(buf) : avail;
+      int n = stream->readBytes(buf, toRead);
+      if (n > 0) {
         ultimoDadoMs = millis();
-        mbedtls_sha256_update(&shaCtx, buf, (size_t)lidos);
-
-        size_t escritos = Update.write(buf, (size_t)lidos);
-        if (escritos != (size_t)lidos) {
-          Serial.printf("[OTA][ERRO] Falha de escrita na flash: %s\n", Update.errorString());
+        mbedtls_sha256_update(&shaCtx, buf, (size_t)n);
+        if (Update.write(buf, (size_t)n) != (size_t)n) {
           Update.abort();
           mbedtls_sha256_free(&shaCtx);
-          http.end();
-          otaStatusTexto = "Erro escrita flash";
+          httpBin.end();
+          otaEmAndamento = false;
+          aplicarSentimento(SENT_BRAVO, "Erro gravar flash", true, false);
           return false;
         }
-
-        totalGravado += escritos;
-        int pct = (int)((totalGravado * 100ULL) / (size_t)contentLength);
-        if (pct != ultimoPctExibido && (pct % 5 == 0 || pct == 100)) {
-          ultimoPctExibido = pct;
-          Serial.printf("[OTA] Progresso: %d%% (%u / %d bytes)\n", pct, (unsigned)totalGravado, contentLength);
-          atualizarTelaOtaImediata(pct, "Baixando firmware...");
+        lidoTotal += (size_t)n;
+        if (millis() - ultimoRenderMs >= 250UL) {
+          ultimoRenderMs = millis();
+          uint8_t pct = (uint8_t)(15 + (lidoTotal * 75UL) / (size_t)totalLen);
+          renderizarProgressoOtaImediato(pct, novaVersao);
         }
       }
-    } else {
-      if (millis() - ultimoDadoMs > 15000UL) {
-        Serial.println("[OTA][ERRO] Timeout de rede durante download do .bin!");
-        Update.abort();
-        mbedtls_sha256_free(&shaCtx);
-        http.end();
-        otaStatusTexto = "Erro: timeout download";
-        return false;
-      }
-      delay(2);
+    } else if (millis() - ultimoDadoMs > 15000UL) {
+      Update.abort();
+      mbedtls_sha256_free(&shaCtx);
+      httpBin.end();
+      otaEmAndamento = false;
+      aplicarSentimento(SENT_DECEPCIONADO, "Timeout download", true, false);
+      return false;
     }
+    yield();
   }
 
-  http.end();
+  httpBin.end();
 
-  uint8_t shaRaw[32];
-  mbedtls_sha256_finish(&shaCtx, shaRaw);
+  uint8_t hashBin[32];
+  mbedtls_sha256_finish(&shaCtx, hashBin);
   mbedtls_sha256_free(&shaCtx);
 
-  if (totalGravado != (size_t)contentLength) {
-    Serial.printf("[OTA][ERRO] Download incompleto (%u / %d bytes)\n", (unsigned)totalGravado, contentLength);
+  char hashHex[65];
+  for (int i = 0; i < 32; i++) {
+    sprintf(&hashHex[i * 2], "%02x", hashBin[i]);
+  }
+  hashHex[64] = '\0';
+
+  renderizarProgressoOtaImediato(95, "SHA-256...");
+  if (strcasecmp(hashHex, shaEsperado) != 0) {
     Update.abort();
-    otaStatusTexto = "Erro: download cortado";
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_ASSUSTADO, "SHA-256 falhou!", true, true);
     return false;
   }
 
-  atualizarTelaOtaImediata(100, "Validando SHA-256...");
-  String shaCalculado = bytesParaHexMinusculo(shaRaw, 32);
-  String shaEsperado = expectedSha256;
-  shaEsperado.trim();
-  shaEsperado.toLowerCase();
-
-  Serial.printf("[OTA] SHA-256 esperado : %s\n", shaEsperado.c_str());
-  Serial.printf("[OTA] SHA-256 calculado: %s\n", shaCalculado.c_str());
-
-  if (shaEsperado.length() != 64 || shaCalculado != shaEsperado) {
-    Serial.println("[OTA][ERRO] SHA-256 DIVERGENTE! Atualizacao abortada com seguranca.");
-    Update.abort();
-    otaStatusTexto = "Erro: SHA-256 invalido";
+  if (!Update.end(true)) {
+    otaEmAndamento = false;
+    aplicarSentimento(SENT_BRAVO, "Falha finalizar OTA", true, false);
     return false;
   }
 
-  if (!Update.end(true) || !Update.isFinished()) {
-    Serial.printf("[OTA][ERRO] Update.end falhou: %s\n", Update.errorString());
-    otaStatusTexto = "Erro ao finalizar OTA";
-    return false;
-  }
-
+  // Zera contador de falhas de boot antes de reiniciar no novo slot
+  prefs.putUChar("boot_fails", 0);
+  renderizarProgressoOtaImediato(100, "OTA OK!");
+  audioMochi.tocarSentimento(SENT_VITORIOSO);
+  delay(800);
+  ESP.restart();
   return true;
 }
 
-void verificarEExecutarOta(bool forcado) {
-  if (otaEmAndamento) return;
+// ==================== PROTOCOLO SERIAL & WEB PORTAL (192.168.4.1) ====================
+void processarGameSerial(const char* payload) {
+  if (!payload || *payload == '\0') return;
+  char copia[RX_LINE_MAX];
+  strncpy(copia, payload, sizeof(copia) - 1);
+  copia[sizeof(copia) - 1] = '\0';
 
-  if (WiFi.status() != WL_CONNECTED) {
-    otaStatusTexto = "Sem Wi-Fi p/ OTA";
-    Serial.println("[OTA] Ignorado: Wi-Fi STA desconectado.");
-    if (forcado) {
-      aplicarSentimento(SENT_TRISTE, "Sem Wi-Fi p/ OTA", true);
-    }
-    return;
+  char* tok[8] = { nullptr };
+  int n = 0;
+  char* cur = copia;
+  while (cur && n < 8) {
+    tok[n++] = cur;
+    char* c = strchr(cur, ',');
+    if (!c) break;
+    *c = '\0';
+    cur = c + 1;
   }
+  if (n < 3) return;
 
-  if (!cfgOtaUrl.startsWith("https://")) {
-    otaStatusTexto = "URL OTA invalida";
-    Serial.println("[OTA][ERRO] Configure uma URL HTTPS valida para o manifesto OTA.");
-    return;
-  }
+  float fBx = strtof(tok[0], nullptr);
+  float fBy = strtof(tok[1], nullptr);
+  float fPy = strtof(tok[2], nullptr);
 
-  otaEmAndamento = true;
-  otaProgressoPct = 0;
-  otaStatusTexto = "Checando versao...";
-  aplicarSentimento(SENT_SURPRESO, "Checando OTA...", true);
-  atualizarTelaOtaImediata(5, "Checando versao...");
-  Serial.printf("[OTA] Consultando manifesto: %s\n", cfgOtaUrl.c_str());
+  remBx = (fBx <= 1.5f) ? (int)lroundf(fBx * 120.0f) + 4 : (int)lroundf(fBx);
+  remBy = (fBy <= 1.5f) ? (int)lroundf(fBy * 10.0f) + 42 : (int)lroundf(fBy);
+  remPy = (fPy <= 1.5f) ? (int)lroundf(fPy * 10.0f) + 42 : (int)lroundf(fPy);
+  remBx = constrain(remBx, 4, 123);
+  remBy = constrain(remBy, 42, 52);
+  remPy = constrain(remPy, 42, 52);
 
-  String manifestJson;
-  bool modoRepoPrivadoApi = (cfgOtaToken.length() > 0 && cfgOtaUrl.indexOf("api.github.com/repos/") >= 0);
+  if (n >= 4) remScore = atoi(tok[3]);
+  if (n >= 5) remBest  = atoi(tok[4]);
 
-  if (modoRepoPrivadoApi) {
-    String releaseJson;
-    if (!baixarTextoHttps(cfgOtaUrl, cfgOtaToken, "application/vnd.github+json", releaseJson)) {
-      otaEmAndamento = false;
-      otaStatusTexto = "Falha API GitHub";
-      aplicarSentimento(SENT_TRISTE, "Erro API GitHub", true);
-      return;
-    }
-    String versionAssetApiUrl;
-    if (!extrairAssetApiUrlGithub(releaseJson, "version.json", versionAssetApiUrl)) {
-      otaEmAndamento = false;
-      otaStatusTexto = "Sem version.json";
-      Serial.println("[OTA][ERRO] Asset version.json nao encontrado na release privada.");
-      aplicarSentimento(SENT_TRISTE, "Sem version.json", true);
-      return;
-    }
-    String signedManifestUrl;
-    if (!resolverUrlFinalAssetPrivado(versionAssetApiUrl, cfgOtaToken, signedManifestUrl) ||
-        !baixarTextoHttps(signedManifestUrl, "", "*/*", manifestJson)) {
-      otaEmAndamento = false;
-      otaStatusTexto = "Falha baixar manifesto";
-      aplicarSentimento(SENT_TRISTE, "Erro manifesto OTA", true);
-      return;
-    }
-  } else {
-    if (!baixarTextoHttps(cfgOtaUrl, "", "application/json", manifestJson)) {
-      otaEmAndamento = false;
-      otaStatusTexto = "Falha ao baixar JSON";
-      aplicarSentimento(SENT_TRISTE, "Falha rede OTA", true);
-      return;
-    }
-  }
-
-  String remoteVer, binUrl, sha256Hex;
-  long binSize = 0;
-
-  if (!extrairCampoJsonString(manifestJson, "version", remoteVer) ||
-      !extrairCampoJsonString(manifestJson, "bin_url", binUrl) ||
-      !extrairCampoJsonString(manifestJson, "sha256", sha256Hex)) {
-    otaEmAndamento = false;
-    otaStatusTexto = "Manifesto JSON invalido";
-    Serial.println("[OTA][ERRO] Campos obrigatorios ausentes em version.json (version/bin_url/sha256).");
-    aplicarSentimento(SENT_TRISTE, "JSON OTA invalido", true);
-    return;
-  }
-  extrairCampoJsonLong(manifestJson, "size", binSize);
-
-  otaUltimaVersaoRemota = remoteVer;
-  int cmp = compararSemver(remoteVer, MOCHI_FW_VERSION);
-  Serial.printf("[OTA] Versao local: v%s | Versao remota: v%s (cmp=%d)\n",
-                MOCHI_FW_VERSION, remoteVer.c_str(), cmp);
-
-  if (cmp <= 0) {
-    otaEmAndamento = false;
-    otaStatusTexto = "Ja atualizado (v" MOCHI_FW_VERSION ")";
-    Serial.println("[OTA] Nenhuma atualizacao mais nova disponivel.");
-    if (forcado) {
-      aplicarSentimento(SENT_FELIZ, "Ja na v" MOCHI_FW_VERSION "!", true);
-    } else {
-      aplicarSentimento(SENT_FELIZ, "Auto Pong ativo!", false);
-    }
-    return;
-  }
-
-  // Se for repositorio privado via API, resolve a URL assinada do asset mochi_ota.bin
-  String downloadFinalUrl = binUrl;
-  if (modoRepoPrivadoApi) {
-    String releaseJson;
-    String binAssetApiUrl;
-    if (!baixarTextoHttps(cfgOtaUrl, cfgOtaToken, "application/vnd.github+json", releaseJson) ||
-        !extrairAssetApiUrlGithub(releaseJson, "mochi_ota.bin", binAssetApiUrl) ||
-        !resolverUrlFinalAssetPrivado(binAssetApiUrl, cfgOtaToken, downloadFinalUrl)) {
-      otaEmAndamento = false;
-      otaStatusTexto = "Erro URL asset privado";
-      aplicarSentimento(SENT_TRISTE, "Erro asset privado", true);
-      return;
-    }
-  }
-
-  Serial.printf("[OTA] Nova versao encontrada! Iniciando atualizacao v%s -> v%s\n",
-                MOCHI_FW_VERSION, remoteVer.c_str());
-  atualizarTelaOtaImediata(10, "Iniciando OTA...");
-
-  if (baixarEGravarBinarioOta(downloadFinalUrl, sha256Hex, binSize)) {
-    prefs.begin("mochi_ota", false);
-    prefs.putString("pending_ver", remoteVer);
-    prefs.putUInt("boot_tries", 0);
-    prefs.end();
-
-    otaStatusTexto = "OTA OK! Reiniciando...";
-    atualizarTelaOtaImediata(100, "OTA OK! Reiniciando");
-    tocarSom(1319, 180);
-    Serial.println("[OTA][SUCESSO] Atualizacao gravada e verificada! Reiniciando ESP32...");
-    delay(1200);
-    ESP.restart();
-  } else {
-    otaEmAndamento = false;
-    aplicarSentimento(SENT_BRAVO, otaStatusTexto.c_str(), true);
-  }
+  modoRemotoAtivo = true;
+  ultimoPacoteRemotoMs = millis();
 }
 
-// ==================== PROTOCOLO SERIAL / WEB (TEXTO PURO) ====================
-void processarComando(char* linha) {
-  while (*linha == ' ' || *linha == '\r' || *linha == '\n') linha++;
-  if (!*linha) return;
+void processarLinhaSerial(char* linha) {
+  while (*linha == ' ' || *linha == '\t') linha++;
+  if (*linha == '\0') return;
 
   if (strncmp(linha, "HB|", 3) == 0) {
-    ultimoRemotoMs = millis();
-    return;
-  }
-  if (strcmp(linha, "OTA|CHECK") == 0) {
-    verificarEExecutarOta(true);
-    return;
-  }
-  if (strcmp(linha, "MODE|AUTO") == 0) {
-    modoRemoto = false;
-    aplicarSentimento(SENT_FELIZ, "Modo autonomo!", true);
-    return;
-  }
-  if (strcmp(linha, "MODE|REMOTE") == 0) {
-    modoRemoto = true;
-    ultimoRemotoMs = millis();
-    aplicarSentimento(SENT_NEUTRO, "POCO conectado!", true);
+    ultimoPacoteRemotoMs = millis();
     return;
   }
   if (strncmp(linha, "GAME|", 5) == 0) {
-    float fbx, fby, fpy;
-    int nsc, nbest, nep;
-    if (sscanf(linha + 5, "%f,%f,%f,%d,%d,%d", &fbx, &fby, &fpy, &nsc, &nbest, &nep) >= 6) {
-      modoRemoto = true;
-      ultimoRemotoMs = millis();
-      int nbx = (fbx <= 1.0f) ? (int)(fbx * SCREEN_WIDTH) : (int)fbx;
-      int nby = (fby <= 1.0f) ? (EYES_ZONE_H + (int)(fby * (SCREEN_HEIGHT - EYES_ZONE_H))) : (int)fby;
-      int npy = (fpy <= 1.0f) ? (EYES_ZONE_H + (int)(fpy * (SCREEN_HEIGHT - EYES_ZONE_H))) : (int)fpy;
-      bx = constrain(nbx, 6, SCREEN_WIDTH - 4);
-      by = constrain(nby, EYES_ZONE_H + 3, SCREEN_HEIGHT - 12);
-      py = constrain(npy, EYES_ZONE_H + 3, SCREEN_HEIGHT - 12);
-      score = nsc;
-      bestScore = max(bestScore, nbest);
-      ep = nep;
-    }
+    processarGameSerial(linha + 5);
+    return;
+  }
+  if (strcmp(linha, "MODE|AUTO") == 0) {
+    modoRemotoAtivo = false;
+    aplicarSentimento(SENT_ANIMADO, "Modo Pong Autonomo!", true, false);
+    return;
+  }
+  if (strcmp(linha, "OTA|CHECK") == 0) {
+    verificarEExecutarOta(false);
+    return;
+  }
+  if (strcmp(linha, "OTA|FORCE") == 0) {
+    verificarEExecutarOta(true);
+    return;
+  }
+  if (strcmp(linha, "AI|RESET") == 0) {
+    pongAI.resetarAprendizado();
+    aplicarSentimento(SENT_SURPRESO, "Memoria IA resetada!", true, true);
+    return;
+  }
+  if (strcmp(linha, "AI|STATS") == 0) {
+    Serial.printf("AI|LVL=%u|W=%lu|L=%lu|RALLIES=%lu|BEST_RALLY=%lu|EPS=%.3f|WEAK_TOP=%.2f|WEAK_BOT=%.2f\n",
+                  pongAI.nivelHabilidade(),
+                  (unsigned long)pongAI.vitoriasMochi,
+                  (unsigned long)pongAI.derrotasMochi,
+                  (unsigned long)pongAI.totalRallies,
+                  (unsigned long)pongAI.recordeRally,
+                  pongAI.epsilon,
+                  pongAI.rivalWeakTop,
+                  pongAI.rivalWeakBot);
     return;
   }
 
   char* pipe = strchr(linha, '|');
   if (pipe) {
     *pipe = '\0';
-    modoRemoto = true;
-    ultimoRemotoMs = millis();
-    aplicarSentimento(parseSentimento(linha), pipe + 1, true);
+    SentimentoMochi s = MochiAudioEngine::parseSentimentoNome(linha);
+    aplicarSentimento(s, pipe + 1, true, true);
+  } else {
+    aplicarSentimento(SENT_CURIOSO, linha, true, false);
   }
 }
 
-void lerSerial() {
+void lerSerialNaoBloqueante() {
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
       if (rxLen > 0) {
         rxBuf[rxLen] = '\0';
-        processarComando(rxBuf);
+        processarLinhaSerial(rxBuf);
         rxLen = 0;
       }
-    } else if (rxLen + 1 < sizeof(rxBuf)) {
+    } else if (rxLen + 1 < RX_LINE_MAX) {
       rxBuf[rxLen++] = c;
     } else {
       rxLen = 0;
@@ -996,271 +1268,256 @@ void lerSerial() {
   }
 }
 
-// ==================== PORTAL WEB EMBARCADO PARA O POCO (192.168.4.1) ====================
-String escaparHtml(const String& s) {
-  String out;
-  out.reserve(s.length() + 8);
-  for (size_t i = 0; i < s.length(); i++) {
-    char c = s[i];
-    if (c == '&') out += "&amp;";
-    else if (c == '<') out += "&lt;";
-    else if (c == '>') out += "&gt;";
-    else if (c == '"') out += "&quot;";
-    else out += c;
+void configurarWebServer() {
+  webServer.on("/", HTTP_GET, []() {
+    String html;
+    html.reserve(2400);
+    html += F("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>");
+    html += F("<title>Mochi v" MOCHI_FW_VERSION "</title><style>body{font-family:sans-serif;background:#111;color:#eee;padding:14px;max-width:480px;margin:auto}");
+    html += F(".card{background:#1e1e24;padding:12px;border-radius:10px;margin-bottom:12px}input,select,button{width:100%;padding:9px;margin:5px 0;border-radius:6px;border:1px solid #444;background:#2a2a32;color:#fff;box-sizing:border-box}");
+    html += F("button{background:#2d7ff9;border:none;font-weight:bold;cursor:pointer}.warn{background:#c93b3b}</style></head><body>");
+    html += F("<h2>Mochi ESP32 (v" MOCHI_FW_VERSION ")</h2>");
+
+    html += F("<div class='card'><b>IA Spike-Pong (RL Persistente)</b><br>");
+    html += "Placar Set: Mochi <b>" + String(pongAI.pontosMochi) + "</b> x <b>" + String(pongAI.pontosRival) + "</b> Rival<br>";
+    html += "Vitorias: <b>" + String(pongAI.vitoriasMochi) + "</b> | Derrotas: <b>" + String(pongAI.derrotasMochi) + "</b> (" + String(pongAI.taxaVitoriaPct(), 1) + "%)<br>";
+    html += "Nivel IA: <b>N" + String(pongAI.nivelHabilidade()) + "</b> | Ralis: " + String(pongAI.totalRallies) + " (Rec: " + String(pongAI.recordeRally) + ")<br>";
+    html += "Exploracao (eps): " + String(pongAI.epsilon * 100.0f, 1) + "% | Fraqueza Rival: " + String(pongAI.rivalWeakTop >= pongAI.rivalWeakBot ? "Topo" : "Base") + "<br>";
+    html += F("<form action='/ai_reset' method='POST'><button class='warn' type='submit'>Zerar Memoria da IA</button></form></div>");
+
+    html += F("<div class='card'><b>Falar &amp; Sentimentos (24)</b><form action='/say' method='POST'>");
+    html += F("<select name='mood'>");
+    char nomeBuf[20];
+    for (uint8_t i = 0; i < SENT_TOTAL_COUNT; i++) {
+      MochiAudioEngine::nomeSentimento((SentimentoMochi)i, nomeBuf, sizeof(nomeBuf));
+      html += "<option value='" + String(nomeBuf) + "'>" + String(nomeBuf) + "</option>";
+    }
+    html += F("</select><input name='text' placeholder='Digite algo para o Mochi falar...' maxlength='80'>");
+    html += F("<button type='submit'>Enviar Voz + Sentimento</button></form></div>");
+
+    html += F("<div class='card'><b>Wi-Fi &amp; Atualizacao OTA GitHub</b>");
+    html += "<p>Status Wi-Fi: <b>" + String(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Desconectado") + "</b></p>";
+    html += F("<form action='/wifi' method='POST'><input name='ssid' placeholder='SSID do Wi-Fi'><input name='pass' type='password' placeholder='Senha Wi-Fi'><button type='submit'>Salvar Wi-Fi e Conectar</button></form>");
+    html += F("<form action='/ota' method='POST'><button type='submit'>Verificar e Atualizar OTA Agora</button></form></div>");
+    html += F("</body></html>");
+    webServer.send(200, "text/html", html);
+  });
+
+  webServer.on("/say", HTTP_POST, []() {
+    String mood = webServer.arg("mood");
+    String text = webServer.arg("text");
+    SentimentoMochi s = MochiAudioEngine::parseSentimentoNome(mood.c_str());
+    if (text.length() == 0) {
+      char nb[20];
+      MochiAudioEngine::nomeSentimento(s, nb, sizeof(nb));
+      text = String("Modo ") + nb + "!";
+    }
+    aplicarSentimento(s, text.c_str(), true, true);
+    webServer.sendHeader("Location", "/");
+    webServer.send(303);
+  });
+
+  webServer.on("/wifi", HTTP_POST, []() {
+    String ssid = webServer.arg("ssid");
+    String pass = webServer.arg("pass");
+    if (ssid.length() > 0) {
+      prefs.putString("wifi_ssid", ssid);
+      prefs.putString("wifi_pass", pass);
+      WiFi.begin(ssid.c_str(), pass.c_str());
+      aplicarSentimento(SENT_CURIOSO, "Conectando Wi-Fi...", true, false);
+    }
+    webServer.sendHeader("Location", "/");
+    webServer.send(303);
+  });
+
+  webServer.on("/ota", HTTP_POST, []() {
+    webServer.send(200, "text/plain", "Checando OTA no GitHub... acompanhe no OLED do Mochi!");
+    delay(150);
+    verificarEExecutarOta(false);
+  });
+
+  webServer.on("/ai_reset", HTTP_POST, []() {
+    pongAI.resetarAprendizado();
+    aplicarSentimento(SENT_CONFUSO, "IA reiniciada do zero!", true, true);
+    webServer.sendHeader("Location", "/");
+    webServer.send(303);
+  });
+
+  webServer.begin();
+}
+
+// ==================== CONEXAO WI-FI & PROTECAO DE ROLLBACK ====================
+void iniciarRede() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASS);
+
+  String ssid = prefs.getString("wifi_ssid", DEFAULT_WIFI_SSID);
+  String pass = prefs.getString("wifi_pass", DEFAULT_WIFI_PASS);
+  if (ssid.length() > 0 && ssid != "SEU_WIFI_AQUI") {
+    WiFi.begin(ssid.c_str(), pass.c_str());
   }
-  return out;
 }
 
-void handleRoot() {
-  String wifiStatus = (WiFi.status() == WL_CONNECTED)
-      ? ("Conectado (" + WiFi.localIP().toString() + ")")
-      : "Desconectado (apenas AP local)";
-
-  String html;
-  html.reserve(3400);
-  html += F("<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
-            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            "<title>Mochi OTA & Controle</title>"
-            "<style>"
-            "body{font-family:system-ui,sans-serif;background:#0f1115;color:#eef2f7;margin:0;padding:16px}"
-            ".card{background:#181c23;border:1px solid #2a313d;border-radius:12px;padding:14px;margin-bottom:14px}"
-            "h2,h3{margin:0 0 10px 0;color:#6ee7b7}"
-            "label{display:block;font-size:13px;color:#9ca3af;margin-top:8px}"
-            "input{width:100%;box-sizing:border-box;padding:9px;margin-top:4px;border-radius:8px;"
-            "border:1px solid #374151;background:#0b0d10;color:#fff;font-size:14px}"
-            "button{padding:10px 14px;border:none;border-radius:8px;font-weight:600;cursor:pointer;margin:4px 4px 0 0}"
-            ".btn-primary{background:#10b981;color:#06281e;width:100%;margin-top:12px}"
-            ".btn-ota{background:#3b82f6;color:#fff;width:100%;margin-top:8px}"
-            ".btn-mood{background:#262c36;color:#e5e7eb}"
-            ".kv{font-size:13px;line-height:1.6;color:#cbd5e1}"
-            "</style></head><body>");
-
-  html += F("<div class='card'><h2>Mochi ESP32 - Painel POCO</h2><div class='kv'>");
-  html += "<b>Firmware:</b> v" MOCHI_FW_VERSION " (particao: " + escaparHtml(particaoAtivaLabel) + ")<br>";
-  html += "<b>Wi-Fi STA:</b> " + escaparHtml(wifiStatus) + "<br>";
-  html += "<b>AP Local:</b> " + String(DEFAULT_AP_SSID) + " (" + WiFi.softAPIP().toString() + ")<br>";
-  html += "<b>Status OTA:</b> " + escaparHtml(otaStatusTexto);
-  html += F("</div></div>");
-
-  html += F("<div class='card'><h3>Controle Rapido</h3>"
-            "<input id='fala' placeholder='Digite uma fala...' value='Oi! Tudo certo pelo POCO!'>"
-            "<div style='margin-top:8px'>"
-            "<button class='btn-mood' onclick=\"sendCmd('FELIZ')\">FELIZ</button>"
-            "<button class='btn-mood' onclick=\"sendCmd('SURPRESO')\">SURPRESO</button>"
-            "<button class='btn-mood' onclick=\"sendCmd('APAIXONADO')\">APAIXONADO</button>"
-            "<button class='btn-mood' onclick=\"sendCmd('SONOLENTO')\">SONOLENTO</button>"
-            "<button class='btn-mood' onclick=\"sendCmd('BRAVO')\">BRAVO</button>"
-            "<button class='btn-mood' onclick=\"fetch('/cmd?c=MODE|AUTO')\">Auto Pong</button>"
-            "</div></div>");
-
-  html += F("<div class='card'><h3>Configuracao Wi-Fi & OTA Nuvem</h3>"
-            "<form method='POST' action='/save'>"
-            "<label>SSID Wi-Fi / Hotspot do POCO</label>"
-            "<input name='ssid' value='");
-  html += escaparHtml(cfgWifiSsid);
-  html += F("'><label>Senha do Wi-Fi</label>"
-            "<input name='pass' type='password' value='");
-  html += escaparHtml(cfgWifiPass);
-  html += F("'><label>URL do Manifesto OTA (version.json)</label>"
-            "<input name='url' value='");
-  html += escaparHtml(cfgOtaUrl);
-  html += F("'><label>GitHub Token (apenas se repo for privado)</label>"
-            "<input name='token' type='password' value='");
-  html += escaparHtml(cfgOtaToken);
-  html += F("'><label>Intervalo Auto-OTA (minutos)</label>"
-            "<input name='min' type='number' min='1' max='1440' value='");
-  html += String(cfgOtaIntervalMin);
-  html += F("'><label><input type='checkbox' name='auto' value='1' style='width:auto' ");
-  if (cfgAutoOta) html += F("checked");
-  html += F("> Verificar OTA automaticamente</label>"
-            "<button class='btn-primary' type='submit'>Salvar na Flash (NVS)</button>"
-            "</form>"
-            "<form method='POST' action='/ota/check'>"
-            "<button class='btn-ota' type='submit'>Verificar e Atualizar OTA Agora</button>"
-            "</form></div>");
-
-  html += F("<script>function sendCmd(m){const f=document.getElementById('fala').value||'OK';"
-            "fetch('/cmd?c='+encodeURIComponent(m+'|'+f));}</script></body></html>");
-
-  server.send(200, "text/html", html);
-}
-
-void handleSaveConfig() {
-  if (server.hasArg("ssid")) cfgWifiSsid = server.arg("ssid");
-  if (server.hasArg("pass")) cfgWifiPass = server.arg("pass");
-  if (server.hasArg("url"))  cfgOtaUrl   = server.arg("url");
-  if (server.hasArg("token")) cfgOtaToken = server.arg("token");
-  if (server.hasArg("min")) {
-    long m = server.arg("min").toInt();
-    cfgOtaIntervalMin = (m >= 1 && m <= 1440) ? (uint32_t)m : DEFAULT_OTA_MIN;
+void verificarSaudeBootOta() {
+  uint8_t fails = prefs.getUChar("boot_fails", 0);
+  if (fails >= 3) {
+    // Se falhou 3 boots seguidos antes de estabilizar, reverte para a particao anterior
+    prefs.putUChar("boot_fails", 0);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  } else {
+    prefs.putUChar("boot_fails", fails + 1);
   }
-  cfgAutoOta = server.hasArg("auto");
-
-  cfgWifiSsid.trim();
-  cfgOtaUrl.trim();
-  cfgOtaToken.trim();
-  salvarConfiguracoesNvs();
-
-  WiFi.disconnect();
-  if (cfgWifiSsid.length() > 0 && cfgWifiSsid != "SEU_WIFI_OU_HOTSPOT_POCO") {
-    WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
-  }
-
-  server.sendHeader("Location", "/");
-  server.send(303, "text/plain", "Configuracao salva!");
 }
 
-void handleOtaCheckPost() {
-  server.send(200, "text/html",
-              "<!doctype html><meta charset='utf-8'><body style='background:#0f1115;color:#fff;font-family:sans-serif;padding:20px'>"
-              "<h3>Verificando OTA no GitHub...</h3><p>Acompanhe na tela OLED do Mochi. Se houver nova versao, ele baixara, validara SHA-256 e reiniciara sozinho.</p>"
-              "<a href='/' style='color:#6ee7b7'>Voltar ao painel</a></body>");
-  delay(200);
-  verificarEExecutarOta(true);
-}
-
-void handleCmd() {
-  if (server.hasArg("c")) {
-    char buf[256];
-    snprintf(buf, sizeof(buf), "%s", server.arg("c").c_str());
-    processarComando(buf);
-  }
-  server.send(200, "text/plain", "OK");
-}
-
-void handleStatusJson() {
-  String j = "{";
-  j += "\"version\":\"" MOCHI_FW_VERSION "\",";
-  j += "\"partition\":\"" + particaoAtivaLabel + "\",";
-  j += "\"wifi_connected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
-  j += "\"sta_ip\":\"" + WiFi.localIP().toString() + "\",";
-  j += "\"ap_ip\":\"" + WiFi.softAPIP().toString() + "\",";
-  j += "\"ota_status\":\"" + otaStatusTexto + "\",";
-  j += "\"free_heap\":" + String(ESP.getFreeHeap());
-  j += "}";
-  server.send(200, "application/json", j);
-}
-
-// ==================== SETUP E LOOP ====================
+// ==================== SETUP & LOOP PRINCIPAL ====================
 void setup() {
-  Serial.begin(115200);
-  delay(150);
-  Serial.println("\n=== INICIANDO MOCHI ESP32 AUTONOMO + OTA ===");
+  Serial.begin(SERIAL_BAUD);
+  prefs.begin("mochi_ota", false);
+  verificarSaudeBootOta();
 
-  buzzerInit();
+  pinMode(PIN_BOTAO, INPUT_PULLUP);
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  ledcAttach(PIN_LED_VERDE,    5000, 8);
+  ledcAttach(PIN_LED_AMARELO,  5000, 8);
+  ledcAttach(PIN_LED_VERMELHO, 5000, 8);
+#else
   pinMode(PIN_LED_VERDE, OUTPUT);
   pinMode(PIN_LED_AMARELO, OUTPUT);
   pinMode(PIN_LED_VERMELHO, OUTPUT);
-  pinMode(PIN_BOTAO, INPUT_PULLUP);
+#endif
 
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  Wire.setClock(100000UL);
+  audioMochi.begin(PIN_BUZZER);
+  randomSeed((uint32_t)esp_random());
 
-  oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
-  if (oledOk) {
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(I2C_CLOCK_HZ);
+
+  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
     display.setRotation(OLED_ROTATION);
     display.clearDisplay();
-    roboEyes.begin(SCREEN_WIDTH, EYES_ZONE_H, FPS_TARGET);
+    roboEyes.begin(SCREEN_WIDTH, EYES_ZONE_H, OLED_FPS);
     roboEyes.setDisplayColors(SSD1306_BLACK, SSD1306_WHITE);
-  } else {
-    Serial.println("[ERRO] OLED SSD1306 nao encontrado em 0x3C (D21/D22)!");
   }
 
-  carregarConfiguracoesNvs();
-  validarPosBootERollback();
+  pongAI.begin(prefs);
+  iniciarRede();
+  configurarWebServer();
 
-  // Modo duplo: AP local (POCO) + STA (Internet para OTA no GitHub)
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(DEFAULT_AP_SSID, DEFAULT_AP_PASS);
-  Serial.printf("[WIFI] AP ativo: %s | IP: %s\n", DEFAULT_AP_SSID, WiFi.softAPIP().toString().c_str());
+  bootTimestampMs = millis();
+  proximaFalaEspontMs = bootTimestampMs + 4500UL;
 
-  if (cfgWifiSsid.length() > 0 && cfgWifiSsid != "SEU_WIFI_OU_HOTSPOT_POCO") {
-    WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
-    Serial.printf("[WIFI] Conectando em %s...\n", cfgWifiSsid.c_str());
-  }
-
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/save", HTTP_POST, handleSaveConfig);
-  server.on("/ota/check", HTTP_POST, handleOtaCheckPost);
-  server.on("/cmd", HTTP_GET, handleCmd);
-  server.on("/status", HTTP_GET, handleStatusJson);
-  server.begin();
-
-  aplicarSentimento(SENT_FELIZ, "Mochi v" MOCHI_FW_VERSION " OK!", true);
-  Serial.printf("STATUS|AUTONOMO|%lu\n", millis());
+  char msgBoot[80];
+  snprintf(msgBoot, sizeof(msgBoot), "Oi Nicolas! Mochi v%s IA Nv.%u!",
+           MOCHI_FW_VERSION, pongAI.nivelHabilidade());
+  aplicarSentimento(SENT_EUFORICO, msgBoot, true, true);
+  Serial.println("STATUS|AUTONOMO|BOOT_OK");
 }
 
 void loop() {
   uint32_t agora = millis();
 
-  server.handleClient();
-  lerSerial();
-  atualizarBuzzer(agora);
-
-  // Reconexao Wi-Fi STA nao bloqueante a cada 15s
-  if (cfgWifiSsid.length() > 0 && cfgWifiSsid != "SEU_WIFI_OU_HOTSPOT_POCO") {
-    if (WiFi.status() != WL_CONNECTED && (agora - ultimoWifiTentativaMs >= 15000UL)) {
-      ultimoWifiTentativaMs = agora;
-      WiFi.disconnect();
-      WiFi.begin(cfgWifiSsid.c_str(), cfgWifiPass.c_str());
-    }
+  // 1. Confirma validade do firmware OTA apos 15s de operacao estavel
+  if (!bootValidadoOta && (agora - bootTimestampMs >= BOOT_STABLE_MS)) {
+    bootValidadoOta = true;
+    prefs.putUChar("boot_fails", 0);
+    esp_ota_mark_app_valid_cancel_rollback();
   }
 
-  // Checagem automatica de OTA (primeira 12s apos conectar e depois no intervalo configurado)
-  if (cfgAutoOta && WiFi.status() == WL_CONNECTED) {
-    uint32_t intervaloMs = cfgOtaIntervalMin * 60000UL;
-    if ((ultimoOtaCheckMs == 0 && agora >= 12000UL) ||
-        (ultimoOtaCheckMs > 0 && (agora - ultimoOtaCheckMs >= intervaloMs))) {
-      ultimoOtaCheckMs = agora;
-      verificarEExecutarOta(false);
-    }
-  }
+  // 2. Servicos de comunicacao e audio nao bloqueante
+  lerSerialNaoBloqueante();
+  webServer.handleClient();
+  audioMochi.update(agora);
+  atualizarLedsHumor(agora);
 
-  // Leitura do botao D0 (clique curto = carinho | segurar 3s = forca OTA)
+  // 3. Leitura do botao D0 (clique curto = carinho/recompensa IA | segurar 3s = OTA)
   bool leituraBtn = digitalRead(PIN_BOTAO);
-  if (leituraBtn != ultimoBtn) {
-    debounceMs = agora;
-    ultimoBtn = leituraBtn;
+  if (leituraBtn != btnEstadoAnterior) {
+    btnDebounceMs = agora;
+    btnEstadoAnterior = leituraBtn;
   }
-  if ((agora - debounceMs) >= 50UL) {
+  if ((agora - btnDebounceMs) >= 45UL) {
     if (leituraBtn == LOW) {
-      if (!btnCurtoDisparado) {
-        btnCurtoDisparado = true;
-        btnLongoDisparado = false;
+      if (btnPressionadoDesdeMs == 0) {
         btnPressionadoDesdeMs = agora;
-        Serial.printf("EVT|BTN_PRESS|%lu\n", agora);
-        aplicarSentimento(SENT_SURPRESO, "Carinho! +1 ponto", true);
-        score++;
-        if (score > bestScore) bestScore = score;
-      } else if (!btnLongoDisparado && (agora - btnPressionadoDesdeMs >= BTN_OTA_HOLD_MS)) {
-        btnLongoDisparado = true;
-        Serial.println("[BOTAO] Pressao longa (3s) -> Disparando OTA manual!");
-        verificarEExecutarOta(true);
+        btnLongPressDisparado = false;
+      } else if (!btnLongPressDisparado && (agora - btnPressionadoDesdeMs >= 3000UL)) {
+        btnLongPressDisparado = true;
+        Serial.println("EVT|OTA_BTN|3000");
+        verificarEExecutarOta(false);
       }
-    } else {
-      btnCurtoDisparado = false;
-      btnLongoDisparado = false;
+    } else if (btnPressionadoDesdeMs != 0) {
+      if (!btnLongPressDisparado) {
+        // Clique curto: carinho + reforco positivo na IA do Pong!
+        pongAI.aplicarReforcoExterno(2.0f);
+        Serial.printf("EVT|BTN_PRESS|%lu\n", (unsigned long)agora);
+        aplicarSentimento(SENT_APAIXONADO, "Carinho! +2.0 recompensa IA!", true, true);
+        proximaFalaEspontMs = agora + 6500UL;
+      }
+      btnPressionadoDesdeMs = 0;
+      btnLongPressDisparado = false;
     }
   }
 
-  // Retorno automatico ao Pong local se controle remoto ficar ocioso
-  if (modoRemoto && (agora - ultimoRemotoMs > REMOTE_TIMEOUT_MS)) {
-    modoRemoto = false;
-    aplicarSentimento(SENT_FELIZ, "Voltei ao Auto Pong", false);
-  }
+  // 4. Passo da fisica e IA RL do Spike-Pong a 60 Hz fixos
+  if (!otaEmAndamento && (agora - ultimoTickFisicaMs >= (1000UL / PHYSICS_HZ))) {
+    ultimoTickFisicaMs = agora;
+    PongRLAgent::EventoTick ev = pongAI.step(agora);
 
-  if (agora - ultimoStatusMs >= 3000UL) {
-    ultimoStatusMs = agora;
-    Serial.printf("STATUS|%s|%lu\n", modoRemoto ? "REMOTE" : "AUTONOMO", agora);
-  }
-
-  atualizarLeds(agora);
-
-  if (agora - ultimoFrameMs >= (1000UL / FPS_TARGET)) {
-    ultimoFrameMs = agora;
-    if (!modoRemoto) {
-      passoJogoAutonomo();
+    if (ev.vitoriaSet) {
+      char msg[80];
+      snprintf(msg, sizeof(msg), "VITORIA #%lu! IA Nv.%u (%.0f%%)!",
+               (unsigned long)pongAI.vitoriasMochi, pongAI.nivelHabilidade(), pongAI.taxaVitoriaPct());
+      aplicarSentimento(SENT_VITORIOSO, msg, true, true);
+      proximaFalaEspontMs = agora + 7000UL;
+    } else if (ev.derrotaSet) {
+      char msg[80];
+      snprintf(msg, sizeof(msg), "Rival levou! Ajustando Q (eps %.0f%%)", pongAI.epsilon * 100.0f);
+      aplicarSentimento(SENT_DECEPCIONADO, msg, true, false);
+      proximaFalaEspontMs = agora + 6500UL;
+    } else if (ev.pontoMochi) {
+      char msg[72];
+      snprintf(msg, sizeof(msg), "Ponto meu! %u x %u (+5.0)", pongAI.pontosMochi, pongAI.pontosRival);
+      aplicarSentimento(SENT_FELIZ, msg, true, true);
+      proximaFalaEspontMs = agora + 6000UL;
+    } else if (ev.pontoRival) {
+      char msg[72];
+      snprintf(msg, sizeof(msg), "Tomou %u x %u! Penalidade -4.5", pongAI.pontosMochi, pongAI.pontosRival);
+      aplicarSentimento(SENT_IRRITADO, msg, true, false);
+      proximaFalaEspontMs = agora + 6000UL;
+    } else if (ev.jogadaTatica) {
+      audioMochi.tocarBipeCurto(1397, 32);
+      if (pongAI.rallyAtual >= 3) {
+        aplicarSentimento(SENT_ESTRATEGICO, "Corte no canto oposto!", false, false);
+        proximaFalaEspontMs = agora + 6000UL;
+      }
+    } else if (ev.rebatidaMochi) {
+      audioMochi.tocarBipeCurto(988, 25);
+      if (pongAI.rallyAtual == 5 || pongAI.rallyAtual == 10) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Rali x%lu! Ninguem passa!", (unsigned long)pongAI.rallyAtual);
+        aplicarSentimento(SENT_CONFIANTE, msg, false, false);
+        proximaFalaEspontMs = agora + 6000UL;
+      }
     }
-    renderizarFrameOled();
+  }
+
+  // 5. Voz e pensamentos espontaneos frequentes (sem travar)
+  if (!otaEmAndamento && (int32_t)(agora - proximaFalaEspontMs) >= 0) {
+    dispararFalaEspontanea(agora);
+  }
+
+  // 6. Checagem periodica automatica de OTA em segundo plano
+  if (!otaEmAndamento && WiFi.status() == WL_CONNECTED &&
+      (agora - ultimoCheckOtaMs >= OTA_CHECK_INTERVAL_MS)) {
+    ultimoCheckOtaMs = agora;
+    verificarEExecutarOta(false);
+  }
+
+  // 7. Commit unico por frame no OLED (30 FPS -> zero flicker)
+  if (agora - ultimoFrameOledMs >= (1000UL / OLED_FPS)) {
+    ultimoFrameOledMs = agora;
+    roboEyes.update();
+    desenharZonaInferior(agora);
+    display.display();
   }
 }
