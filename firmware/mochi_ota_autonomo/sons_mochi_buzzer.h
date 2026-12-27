@@ -83,18 +83,30 @@ static const PerfilSentimento PERFIS_SENTIMENTOS[SENT_COUNT] PROGMEM = {
   {"PENSATIVO",     60, 150,   0, LED_MODO_PULSO_SUAVE,  3, {{494, 65, 30}, {587, 65, 30}, {659, 90, 0},  {0,0,0},    {0,0,0}}}
 };
 
+// Fanfarra de deploy/OTA v1.3.1: 523, 659, 784, 1047, 784, 1047 Hz
+static const NotaMochi FANFARRA_DEPLOY_OTA[6] PROGMEM = {
+  {523,  95, 30},
+  {659,  95, 30},
+  {784,  95, 35},
+  {1047, 130, 40},
+  {784,  95, 35},
+  {1047, 220, 0}
+};
+
 class MochiBuzzerSequencer {
 public:
   enum EstadoBuzzer : uint8_t {
     ESTADO_IDLE = 0,
     ESTADO_NOTA,
     ESTADO_PAUSA,
-    ESTADO_SFX
+    ESTADO_SFX,
+    ESTADO_FANFARRA
   };
 
   explicit MochiBuzzerSequencer(uint8_t pin)
-      : buzzerPin(pin), estado(ESTADO_IDLE), idxNota(0), proxEventoMs(0), freqAtual(0) {
-    memset(&perfilAtual, 0, sizeof(perfilAtual));
+      : buzzerPin(pin), estado(ESTADO_IDLE), idxNota(0), qtdSeq(0),
+        proxEventoMs(0), freqAtual(0) {
+    memset(seqAtual, 0, sizeof(seqAtual));
   }
 
   void begin() {
@@ -112,6 +124,7 @@ public:
   void parar() {
     estado = ESTADO_IDLE;
     idxNota = 0;
+    qtdSeq = 0;
     aplicarFrequencia(0);
   }
 
@@ -125,19 +138,31 @@ public:
   }
 
   void tocarSentimento(Sentimento s) {
-    carregarPerfil(s, perfilAtual);
-    if (perfilAtual.qtdNotas == 0) {
+    if (estado == ESTADO_FANFARRA) return;
+    PerfilSentimento p;
+    carregarPerfil(s, p);
+    if (p.qtdNotas == 0) {
       parar();
       return;
     }
+    qtdSeq = (p.qtdNotas > 6) ? 6 : p.qtdNotas;
+    memcpy(seqAtual, p.notas, qtdSeq * sizeof(NotaMochi));
     idxNota = 0;
+    estado = ESTADO_NOTA;
+    iniciarNota(millis());
+  }
+
+  void tocarFanfarraDeployOta() {
+    qtdSeq = 6;
+    memcpy_P(seqAtual, FANFARRA_DEPLOY_OTA, sizeof(FANFARRA_DEPLOY_OTA));
+    idxNota = 0;
+    estado = ESTADO_FANFARRA;
     iniciarNota(millis());
   }
 
   void tocarSfx(uint16_t freq, uint16_t durMs) {
     if (freq == 0 || durMs == 0) return;
-    if (estado == ESTADO_NOTA || estado == ESTADO_PAUSA) return;
-
+    if (estado != ESTADO_IDLE && estado != ESTADO_SFX) return;
     estado = ESTADO_SFX;
     aplicarFrequencia(freq);
     proxEventoMs = millis() + durMs;
@@ -152,18 +177,17 @@ public:
       return;
     }
 
-    const NotaMochi& n = perfilAtual.notas[idxNota];
-    if (estado == ESTADO_NOTA) {
+    const NotaMochi& n = seqAtual[idxNota];
+    if (estado == ESTADO_NOTA || estado == ESTADO_FANFARRA) {
       aplicarFrequencia(0);
       if (n.pausaMs > 0) {
-        estado = ESTADO_PAUSA;
         proxEventoMs = agora + n.pausaMs;
         return;
       }
     }
 
     idxNota++;
-    if (idxNota >= perfilAtual.qtdNotas || idxNota >= 5) {
+    if (idxNota >= qtdSeq) {
       parar();
       return;
     }
@@ -191,9 +215,10 @@ private:
   uint8_t buzzerPin;
   EstadoBuzzer estado;
   uint8_t idxNota;
+  uint8_t qtdSeq;
   uint32_t proxEventoMs;
   uint32_t freqAtual;
-  PerfilSentimento perfilAtual;
+  NotaMochi seqAtual[6];
 
   void aplicarFrequencia(uint32_t freq) {
     if (freq == freqAtual) return;
@@ -207,9 +232,8 @@ private:
   }
 
   void iniciarNota(uint32_t agora) {
-    const NotaMochi& n = perfilAtual.notas[idxNota];
+    const NotaMochi& n = seqAtual[idxNota];
     aplicarFrequencia(n.freq);
-    estado = ESTADO_NOTA;
     proxEventoMs = agora + n.durMs;
   }
 };
