@@ -152,7 +152,7 @@ public:
     iniciarNota(millis());
   }
 
-  void tocarFanfarraDeployOta() {
+  void tocarFanfarraDeploy() {
     qtdSeq = 6;
     memcpy_P(seqAtual, FANFARRA_DEPLOY_OTA, sizeof(FANFARRA_DEPLOY_OTA));
     idxNota = 0;
