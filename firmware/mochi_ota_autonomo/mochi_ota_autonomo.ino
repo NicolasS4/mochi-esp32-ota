@@ -6,7 +6,9 @@
 #include <WiFiClientSecure.h>
 #include <Update.h>
 #include <Preferences.h>
+#include <time.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 #include <mbedtls/sha256.h>
 #include <math.h>
 #include <Adafruit_GFX.h>
@@ -32,27 +34,34 @@
 #define PIN_LED_VERMELHO   27
 #define PIN_BOTAO          0
 
-// ==================== REDE, PORTAL & OTA ====================
-static const char* DEFAULT_AP_SSID   = "Mochi-AP";
-static const char* DEFAULT_AP_PASS   = "mochi1234";
-static const char* DEFAULT_WIFI_SSID = "";
-static const char* DEFAULT_WIFI_PASS = "";
-static const char* DEFAULT_OTA_URL   = "https://github.com/NicolasS4/mochi-esp32-ota/releases/latest/download/version.json";
-static const char* DEFAULT_OTA_TOKEN = "";
-static const uint32_t DEFAULT_OTA_MIN = 30;
+// ==================== REDE, PORTAL, NTP & OTA ====================
+static const char* DEFAULT_AP_SSID     = "Mochi-AP";
+static const char* DEFAULT_AP_PASS     = "mochi1234";
+static const char* DEFAULT_WIFI_SSID   = "";
+static const char* DEFAULT_WIFI_PASS   = "";
+static const char* DEFAULT_OTA_URL     = "https://github.com/NicolasS4/mochi-esp32-ota/releases/latest/download/version.json";
+static const char* DEFAULT_OTA_TOKEN   = "";
+static const uint32_t DEFAULT_OTA_MIN  = 30;
+
+// Padrao NTP America/Belem (UTC-3 fixo -> POSIX "BRT3"), dormir 23:00, acordar 07:00
+static const char* DEFAULT_TZ_POSIX    = "BRT3";
+static constexpr uint8_t DEFAULT_DORMIR_HORA  = 23;
+static constexpr uint8_t DEFAULT_DORMIR_MIN   = 0;
+static constexpr uint8_t DEFAULT_ACORDAR_HORA = 7;
+static constexpr uint8_t DEFAULT_ACORDAR_MIN  = 0;
 
 // ==================== TIMINGS ====================
-static constexpr uint32_t FRAME_OLED_MS          = 33;
-static constexpr uint32_t TICK_JOGOS_MS          = 16;
-static constexpr uint32_t TEMPO_TELA_OLHOS_MS    = 9000;
-static constexpr uint32_t TEMPO_TELA_JOGO_MS     = 14000;
-static constexpr uint32_t TEMPO_TROCA_JOGO_MS    = 36000;
-static constexpr uint32_t WATCHDOG_LINK_MS       = 4500;
-static constexpr uint32_t DEBOUNCE_BTN_MS        = 45;
-static constexpr uint32_t HOLD_OTA_BTN_MS        = 3000;
-static constexpr uint32_t HOLD_RESET_BTN_MS      = 8000;
-static constexpr uint32_t WIFI_RETRY_MS          = 15000;
-static constexpr size_t   RX_SERIAL_MAX          = 256;
+static constexpr uint32_t FRAME_OLED_MS         = 33;
+static constexpr uint32_t TICK_JOGO_MS          = 55;
+static constexpr uint32_t WATCHDOG_LINK_MS      = 4500;
+static constexpr uint32_t DEBOUNCE_BTN_MS       = 45;
+static constexpr uint32_t HOLD_OTA_BTN_MS       = 3000;
+static constexpr uint32_t HOLD_RESET_BTN_MS     = 8000;
+static constexpr uint32_t WIFI_RETRY_MS         = 15000;
+static constexpr uint32_t CICLO_JOGO_MS         = 35000;
+static constexpr uint32_t CICLO_OLHOS_MS        = 14000;
+static constexpr uint32_t INTERVALO_SOM_SONO_MS = 30000;
+static constexpr size_t   RX_SERIAL_MAX         = 256;
 
 // ==================== WRAPPER OLED ZERO-FLICKER ====================
 class OledEyeCanvas : public Adafruit_GFX {
@@ -65,29 +74,24 @@ public:
       realDisplay.drawPixel(x, y, color);
     }
   }
-
   void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) override {
     if (y >= EYES_ZONE_H || y + h <= 0) return;
     if (y < 0) { h += y; y = 0; }
     if (y + h > EYES_ZONE_H) { h = EYES_ZONE_H - y; }
     realDisplay.fillRect(x, y, w, h, color);
   }
-
   void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color) override {
     if (y >= 0 && y < EYES_ZONE_H) realDisplay.drawFastHLine(x, y, w, color);
   }
-
   void drawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color) override {
     if (y >= EYES_ZONE_H || y + h <= 0) return;
     if (y < 0) { h += y; y = 0; }
     if (y + h > EYES_ZONE_H) { h = EYES_ZONE_H - y; }
     realDisplay.drawFastVLine(x, y, h, color);
   }
-
   void clearDisplay() {
     realDisplay.fillRect(0, 0, SCREEN_WIDTH, EYES_ZONE_H, SSD1306_BLACK);
   }
-
   void display() {}
 
 private:
@@ -110,23 +114,29 @@ Sentimento sentimentoAtual = SENT_FELIZ;
 uint8_t ledBaseV = 210, ledBaseA = 20, ledBaseR = 0;
 uint8_t ledModoAtual = LED_MODO_PULSO_SUAVE;
 
-char textoFalaAtual[64] = "Mochi v1.3.1 pronto!";
+char textoFalaAtual[64] = "Mochi v1.3.2 pronto!";
 uint32_t falaExpiraMs = 0;
 uint32_t proxVozEspontaneaMs = 0;
 uint32_t ultimaRolagemTextoMs = 0;
 uint8_t offsetRolagemTexto = 0;
 uint8_t ultimoIndiceFrase = 255;
 
-enum ModoTelaOled : uint8_t {
-  TELA_OLHOS = 0,
-  TELA_JOGO_FULL = 1
+// Janela alternada: JOGO_FULL (tela cheia 0..63) <-> OLHOS_FULL (RoboEyes + faixa inferior)
+enum ModoTela : uint8_t {
+  TELA_JOGO_FULL = 0,
+  TELA_OLHOS_FULL
 };
+ModoTela modoTelaAtual = TELA_JOGO_FULL;
+uint32_t ultimoTrocaTelaMs = 0;
 
-ModoTelaOled telaAtual = TELA_OLHOS;
-bool alternanciaTelaAtiva = true;
-uint32_t proxAlternanciaTelaMs = 0;
+// ==================== ESTADO DO RECURSO DE SONO (v1.3.2) ====================
+bool estaDormindo = false;
+bool sonoForcadoManual = false;
+bool acordadoManualmenteNoCiclo = false;
+uint32_t ultimoSomDormindoMs = 0;
+uint32_t ultimoCheckSonoMs = 0;
 
-enum ModoJogo : uint8_t {
+enum TipoJogo : uint8_t {
   JOGO_PONG = 0,
   JOGO_SNAKE,
   JOGO_BREAKOUT,
@@ -135,88 +145,39 @@ enum ModoJogo : uint8_t {
   JOGO_COUNT
 };
 
-static const char* NOMES_JOGOS[JOGO_COUNT] = {
-  "PONG", "SNAKE", "BREAK", "FLAPPY", "TETRIS"
-};
-
-// ==================== CONSTANTES DOS 5 JOGOS ====================
-static constexpr uint8_t SNAKE_COLS = 24;
-static constexpr uint8_t SNAKE_ROWS = 10;
-static constexpr uint8_t SNAKE_MAX  = 96;
-
-static constexpr uint8_t BRK_ROWS   = 4;
-static constexpr uint8_t BRK_COLS   = 8;
-
-static constexpr uint8_t TET_COLS   = 10;
-static constexpr uint8_t TET_ROWS   = 14;
-
-// 7 pecas Tetris x 4 rotacoes x 4 blocos (dx, dy)
-static const int8_t TET_SHAPES[7][4][4][2] PROGMEM = {
-  // I
-  {{{0,1},{1,1},{2,1},{3,1}}, {{2,0},{2,1},{2,2},{2,3}}, {{0,2},{1,2},{2,2},{3,2}}, {{1,0},{1,1},{1,2},{1,3}}},
-  // O
-  {{{1,0},{2,0},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{2,1}}},
-  // T
-  {{{1,0},{0,1},{1,1},{2,1}}, {{1,0},{1,1},{2,1},{1,2}}, {{0,1},{1,1},{2,1},{1,2}}, {{1,0},{0,1},{1,1},{1,2}}},
-  // S
-  {{{1,0},{2,0},{0,1},{1,1}}, {{1,0},{1,1},{2,1},{2,2}}, {{1,1},{2,1},{0,2},{1,2}}, {{0,0},{0,1},{1,1},{1,2}}},
-  // Z
-  {{{0,0},{1,0},{1,1},{2,1}}, {{2,0},{1,1},{2,1},{1,2}}, {{0,1},{1,1},{1,2},{2,2}}, {{1,0},{0,1},{1,1},{0,2}}},
-  // J
-  {{{0,0},{0,1},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{1,2}}, {{0,1},{1,1},{2,1},{2,2}}, {{1,0},{1,1},{0,2},{1,2}}},
-  // L
-  {{{2,0},{0,1},{1,1},{2,1}}, {{1,0},{1,1},{1,2},{2,2}}, {{0,1},{1,1},{2,1},{0,2}}, {{0,0},{1,0},{1,1},{1,2}}}
-};
-
 struct EstadoJogos {
-  ModoJogo modo = JOGO_PONG;
+  TipoJogo jogoAtual = JOGO_PONG;
   float iaSkill = 0.45f;
-  bool usandoArenaExterna = false;
-  uint32_t ultimoCicloJogoMs = 0;
-
-  // 1) PONG (Q-Learning tabular 27 estados x 3 acoes + previsao de reflexao)
-  float bx = 0.50f, by = 0.50f;
-  float vx = 0.022f, vy = 0.015f;
-  float pyMochi = 0.50f, pyRival = 0.50f, alvoMochiY = 0.50f;
   float qTable[27] = {0};
-  uint16_t ptsMochi = 0, ptsRival = 0;
-  uint16_t setsVencidos = 0, melhorSequencia = 0, raliAtual = 0, episodio = 1;
+  uint16_t score = 0;
+  uint16_t bestScore = 0;
+  uint16_t wins = 0;
+  uint16_t episodio = 1;
+  bool usandoArenaExterna = false;
 
-  // 2) SNAKE (Busca com flood-fill e pesos adaptativos)
-  int8_t snakeX[SNAKE_MAX];
-  int8_t snakeY[SNAKE_MAX];
+  // Pong
+  float bx = 64.0f, by = 32.0f, vx = 2.6f, vy = 1.6f, pyMochi = 32.0f, pyRival = 32.0f;
+
+  // Snake (grid 32x12 em 128x64 -> 4px por celula, reservando 8px topo para HUD)
   uint8_t snakeLen = 4;
-  uint8_t snakeDir = 0; // 0=dir, 1=baixo, 2=esq, 3=cima
-  int8_t foodX = 16, foodY = 5;
-  uint16_t snakeScore = 0, snakeBest = 0;
-  float wSnkComida = 1.25f, wSnkEspaco = 0.85f, wSnkCentro = 0.20f;
-  uint32_t ultimoStepSnakeMs = 0;
+  int8_t snakeX[24] = {10, 9, 8, 7};
+  int8_t snakeY[24] = {7, 7, 7, 7};
+  int8_t dirX = 1, dirY = 0;
+  int8_t foodX = 22, foodY = 7;
 
-  // 3) BREAKOUT (Previsao de ricochete + vies tatico aprendido)
-  uint8_t bricks[BRK_ROWS][BRK_COLS];
-  float brkBx = 0.50f, brkBy = 0.72f;
-  float brkVx = 0.018f, brkVy = -0.022f;
-  float brkPadX = 0.50f, brkAimBias = 0.04f;
-  uint16_t brkScore = 0, brkClears = 0;
+  // Breakout
+  float brkX = 64.0f, brkY = 42.0f, brkVx = 2.4f, brkVy = -2.2f, brkPadX = 64.0f;
+  uint8_t bricks[3] = {0xFF, 0xFF, 0xFF};
 
-  // 4) FLAPPY (Politica RL adaptativa de salto)
-  float flpY = 0.48f, flpVy = 0.0f;
-  float pipeX[2] = {0.75f, 1.32f};
-  float pipeGapY[2] = {0.45f, 0.58f};
-  bool pipeContado[2] = {false, false};
-  float flpGapBias = 0.01f, flpVelGain = 3.2f;
-  uint16_t flpScore = 0, flpBest = 0;
-  uint32_t ultimoStepFlappyMs = 0;
+  // Flappy
+  float flpY = 30.0f, flpVy = 0.0f;
+  int16_t pipeX = 120;
+  uint8_t pipeGapY = 28;
 
-  // 5) TETRIS (Avaliacao heuristica de tabuleiro com pesos aprendidos)
-  uint8_t tetGrid[TET_ROWS][TET_COLS];
-  uint8_t tetType = 0, tetNextType = 1, tetRot = 0;
-  int8_t tetX = 3, tetY = 0;
-  uint8_t tetTargetRot = 0;
-  int8_t tetTargetX = 3;
-  uint16_t tetLines = 0, tetScore = 0;
-  float tetWLines = 1.80f, tetWHeight = 0.55f, tetWHoles = 1.15f, tetWBump = 0.35f;
-  uint32_t ultimoStepTetrisMs = 0;
+  // Tetris simples (grade 10x12)
+  uint16_t tetGrid[12] = {0};
+  int8_t tetX = 4, tetY = 0;
+  uint8_t tetRot = 0;
 } jogos;
 
 struct ConfigMochi {
@@ -226,14 +187,20 @@ struct ConfigMochi {
   char otaToken[96];
   char llmEndpoint[160];
   char llmKey[96];
+  char tzPosix[48];
   uint32_t otaIntervaloMin;
+  uint8_t dormirHora;
+  uint8_t dormirMin;
+  uint8_t acordarHora;
+  uint8_t acordarMin;
+  bool sonoAtivo;
 } cfg;
 
 char csrfToken[24] = "";
 bool otaEmAndamento = false;
-bool otaSolicitadoViaWeb = false;
 uint8_t otaProgressoPct = 0;
 char otaStatusMsg[48] = "Pronto";
+bool fanfarraDeployPendente = false;
 uint32_t ultimoCheckOtaMs = 0;
 uint32_t ultimaTentativaWifiMs = 0;
 
@@ -241,26 +208,44 @@ char rxSerialBuf[RX_SERIAL_MAX];
 size_t rxSerialLen = 0;
 bool rxSerialOverflow = false;
 
+static const char* NOMES_JOGOS[JOGO_COUNT] = {
+  "PONG", "SNAKE", "BREAK", "FLAPPY", "TETRIS"
+};
+
 struct FraseEspontanea {
   Sentimento sent;
   const char* texto;
 };
 
 static const FraseEspontanea FRASES_IDLE[] PROGMEM = {
-  {SENT_CURIOSO,      "Hmm, o que temos hoje?"},
+  {SENT_CURIOSO,      "Alternando jogos + olhos!"},
   {SENT_FELIZ,        "Adoro jogar com voce!"},
   {SENT_BRINCALHAO,   "Bip-bop! Vamos nessa!"},
-  {SENT_CONFIANTE,    "IA calibrada e pronta!"},
+  {SENT_CONFIANTE,    "IA Q-Learning evoluindo!"},
   {SENT_ANIMADO,      "Energia 100% carregada!"},
-  {SENT_ESTRATEGICO,  "Calculando jogadas..."},
+  {SENT_ESTRATEGICO,  "Calculando reflexoes..."},
   {SENT_PENSATIVO,    "Pensando no proximo lance"},
   {SENT_GRATO,        "Valeu por me ligar!"},
   {SENT_SURPRESA_BOA, "Opa! Tive uma ideia!"},
-  {SENT_FOCADO,       "Modo turbo ativado!"},
+  {SENT_FOCADO,       "Modo arcade ativado!"},
   {SENT_ORGULHOSO,    "Ninguem me segura hoje!"},
   {SENT_APAIXONADO,   "Mochi feliz por aqui <3"}
 };
 static constexpr uint8_t QTD_FRASES_IDLE = sizeof(FRASES_IDLE) / sizeof(FRASES_IDLE[0]);
+
+// Prototipos
+void entrarModoSono(bool manual);
+void acordarMochi(bool peloBotaoOuManual);
+
+// ==================== UTILITARIOS DE HORA NTP (AMERICA/BELEM) ====================
+bool obterHoraLocal(struct tm& timeinfo) {
+  if (!getLocalTime(&timeinfo, 0)) return false;
+  return ((timeinfo.tm_year + 1900) >= 2024);
+}
+
+void formatarHoraMin(uint8_t h, uint8_t m, char* out, size_t outSize) {
+  snprintf(out, outSize, "%02u:%02u", (unsigned)h, (unsigned)m);
+}
 
 // ==================== SANITIZACAO UTF-8 -> ASCII ====================
 void sanitizarUtf8Oled(const char* src, char* dst, size_t dstSize) {
@@ -295,21 +280,26 @@ void sanitizarUtf8Oled(const char* src, char* dst, size_t dstSize) {
       }
       if (rep != 0) dst[o++] = rep;
       i += 2;
-    } else if ((c & 0xE0) == 0xC0 && src[i + 1] != '\0') {
-      i += 2;
-    } else if ((c & 0xF0) == 0xE0 && src[i + 1] != '\0' && src[i + 2] != '\0') {
-      i += 3;
-    } else if ((c & 0xF8) == 0xF0 && src[i + 1] != '\0' && src[i + 2] != '\0' && src[i + 3] != '\0') {
-      i += 4;
-    } else {
-      i++;
-    }
+    } else if ((c & 0xE0) == 0xC0 && src[i + 1] != '\0') i += 2;
+    else if ((c & 0xF0) == 0xE0 && src[i + 1] != '\0' && src[i + 2] != '\0') i += 3;
+    else if ((c & 0xF8) == 0xF0 && src[i + 1] != '\0' && src[i + 2] != '\0' && src[i + 3] != '\0') i += 4;
+    else i++;
   }
   dst[o] = '\0';
 }
 
 // ==================== SENTIMENTOS & LEDS ====================
 void aplicarExpressaoOlhos(Sentimento s, bool permitirAnimacao) {
+  if (estaDormindo) {
+    roboEyes.setMood(TIRED);
+    roboEyes.setCuriosity(false);
+    roboEyes.setAutoblinker(false, 5, 3);
+    roboEyes.setIdleMode(false, 3, 2);
+    roboEyes.close();
+    return;
+  }
+
+  roboEyes.open();
   switch (s) {
     case SENT_FELIZ: case SENT_GRATO: case SENT_APAIXONADO:
       roboEyes.setMood(HAPPY); roboEyes.setCuriosity(false);
@@ -324,10 +314,6 @@ void aplicarExpressaoOlhos(Sentimento s, bool permitirAnimacao) {
     case SENT_CURIOSO: case SENT_BRINCALHAO: case SENT_ESTRATEGICO: case SENT_PENSATIVO:
       roboEyes.setMood(DEFAULT); roboEyes.setCuriosity(true);
       roboEyes.setAutoblinker(true, 3, 2); roboEyes.setIdleMode(true, 1, 2);
-      break;
-    case SENT_CONFIANTE: case SENT_FOCADO:
-      roboEyes.setMood(DEFAULT); roboEyes.setCuriosity(false);
-      roboEyes.setAutoblinker(true, 4, 2); roboEyes.setIdleMode(false, 2, 2);
       break;
     case SENT_BRAVO: case SENT_IRRITADO:
       roboEyes.setMood(ANGRY); roboEyes.setCuriosity(false);
@@ -349,15 +335,8 @@ void aplicarExpressaoOlhos(Sentimento s, bool permitirAnimacao) {
   }
 }
 
-void alternarTelaOled(ModoTelaOled novaTela, uint32_t duracaoMs) {
-  if (telaAtual != novaTela) {
-    telaAtual = novaTela;
-    if (oledOk) display.clearDisplay();
-  }
-  proxAlternanciaTelaMs = millis() + duracaoMs;
-}
-
-void expressarSentimento(Sentimento s, const char* fala, bool tocarSom = true, uint32_t duracaoFalaMs = 3600, bool mostrarOlhos = false) {
+void expressarSentimento(Sentimento s, const char* fala, bool tocarSom = true, uint32_t duracaoFalaMs = 3600) {
+  if (estaDormindo) return;
   if (s >= SENT_COUNT) s = SENT_NEUTRO;
   bool mudou = (s != sentimentoAtual);
   sentimentoAtual = s;
@@ -367,10 +346,6 @@ void expressarSentimento(Sentimento s, const char* fala, bool tocarSom = true, u
   ledBaseV = p.ledV; ledBaseA = p.ledA; ledBaseR = p.ledR; ledModoAtual = p.modoLed;
 
   aplicarExpressaoOlhos(s, mudou);
-
-  if (mostrarOlhos && alternanciaTelaAtiva && !otaEmAndamento) {
-    alternarTelaOled(TELA_OLHOS, max<uint32_t>(duracaoFalaMs, 3800));
-  }
 
   if (fala && fala[0] != '\0') {
     sanitizarUtf8Oled(fala, textoFalaAtual, sizeof(textoFalaAtual));
@@ -386,6 +361,13 @@ void atualizarLeds(uint32_t agora) {
   if (otaEmAndamento) {
     bool blink = ((agora / 120) % 2) == 0;
     v = blink ? 0 : 120; a = blink ? 220 : 20; r = 0;
+  } else if (estaDormindo) {
+    // Modo sono: LEDs praticamente apagados (respiracao ultra-suave maxima 4/255)
+    uint8_t fase = (agora / 24) % 256;
+    uint8_t tri = (fase < 128) ? (fase * 2) : ((255 - fase) * 2);
+    v = 0;
+    a = 1 + (tri / 85);
+    r = 0;
   } else if (ledModoAtual == LED_MODO_PULSO_SUAVE) {
     uint8_t fase = (agora / 10) % 256;
     uint8_t tri = (fase < 128) ? (fase * 2) : ((255 - fase) * 2);
@@ -407,676 +389,417 @@ void atualizarLeds(uint32_t agora) {
   analogWrite(PIN_LED_VERMELHO, r);
 }
 
-// ==================== 1) PONG (Q-LEARNING + PREVISAO) ====================
-float preverYNoAlvo(float startX, float startY, float velX, float velY, float alvoX) {
-  if (fabsf(velX) < 0.0001f) return startY;
-  float x = startX, y = startY, vx = velX, vy = velY;
-  for (int passo = 0; passo < 140; passo++) {
-    x += vx; y += vy;
-    if (y <= 0.08f) { y = 0.08f + (0.08f - y); vy = fabsf(vy); }
-    else if (y >= 0.92f) { y = 0.92f - (y - 0.92f); vy = -fabsf(vy); }
-    if ((vx < 0.0f && x <= alvoX) || (vx > 0.0f && x >= alvoX)) break;
+// ==================== CONTROLE DE SONO (v1.3.2) ====================
+void entrarModoSono(bool manual) {
+  if (estaDormindo) return;
+  estaDormindo = true;
+  sonoForcadoManual = manual;
+  acordadoManualmenteNoCiclo = false;
+  modoTelaAtual = TELA_OLHOS_FULL;
+  sentimentoAtual = SENT_SONOLENTO;
+
+  roboEyes.setMood(TIRED);
+  roboEyes.setCuriosity(false);
+  roboEyes.setAutoblinker(false, 5, 3);
+  roboEyes.setIdleMode(false, 3, 2);
+  roboEyes.close();
+
+  if (oledOk) {
+    display.ssd1306_command(SSD1306_SETCONTRAST);
+    display.ssd1306_command(0x01); // OLED escuro
   }
-  return constrain(y, 0.12f, 0.88f);
+
+  buzzer.tocarSomDormindo();
+  ultimoSomDormindoMs = millis();
+  Serial.println("STATUS|SLEEP|ON");
 }
 
-int qEstadoAtual() {
-  int ey = (jogos.by < 0.35f) ? 0 : ((jogos.by > 0.65f) ? 2 : 1);
-  int evx = (jogos.vx < -0.004f) ? 0 : ((jogos.vx > 0.004f) ? 2 : 1);
-  int dy = (jogos.by < jogos.pyMochi - 0.08f) ? 0 : ((jogos.by > jogos.pyMochi + 0.08f) ? 2 : 1);
-  return (ey * 9) + (evx * 3) + dy;
+void acordarMochi(bool peloBotaoOuManual) {
+  if (!estaDormindo) return;
+  estaDormindo = false;
+  sonoForcadoManual = false;
+  if (peloBotaoOuManual) {
+    acordadoManualmenteNoCiclo = true;
+  }
+
+  if (oledOk) {
+    display.ssd1306_command(SSD1306_SETCONTRAST);
+    display.ssd1306_command(0xCF); // Restaura brilho normal do OLED
+  }
+
+  roboEyes.open();
+  sentimentoAtual = SENT_FELIZ;
+  PerfilSentimento p;
+  buzzer.carregarPerfil(SENT_FELIZ, p);
+  ledBaseV = p.ledV; ledBaseA = p.ledA; ledBaseR = p.ledR; ledModoAtual = p.modoLed;
+  aplicarExpressaoOlhos(SENT_FELIZ, true);
+
+  const char* msgAcordar = peloBotaoOuManual ? "Opa! Acordei!" : "Bom dia! Acordei!";
+  sanitizarUtf8Oled(msgAcordar, textoFalaAtual, sizeof(textoFalaAtual));
+  offsetRolagemTexto = 0;
+  ultimaRolagemTextoMs = millis();
+  falaExpiraMs = millis() + 4200;
+  modoTelaAtual = TELA_OLHOS_FULL;
+  ultimoTrocaTelaMs = millis();
+  proxVozEspontaneaMs = millis() + 7500;
+
+  if (!otaEmAndamento) buzzer.tocarSomAcordar();
+  Serial.println("STATUS|SLEEP|OFF");
 }
 
-void atualizarQLearning(int estadoAnt, int acao, float recompensa, int estadoProx) {
-  const float alpha = 0.28f;
-  const float gamma = 0.85f;
-  int baseProx = estadoProx * 3;
-  float maxQProx = max(jogos.qTable[baseProx], max(jogos.qTable[baseProx + 1], jogos.qTable[baseProx + 2]));
-  int idx = estadoAnt * 3 + acao;
-  jogos.qTable[idx] += alpha * (recompensa + gamma * maxQProx - jogos.qTable[idx]);
-}
+void atualizarEstadoSono(uint32_t agora) {
+  if (otaEmAndamento) return;
 
-void reiniciarBolaPong(float dirX) {
-  jogos.bx = 0.50f;
-  jogos.by = 0.25f + (float)(random(0, 51)) / 100.0f;
-  float velBase = 0.021f + 0.007f * jogos.iaSkill;
-  jogos.vx = dirX * velBase;
-  float ang = ((float)random(-35, 36)) / 1000.0f;
-  if (fabsf(ang) < 0.011f) ang = (ang >= 0.0f) ? 0.013f : -0.013f;
-  jogos.vy = ang;
-  jogos.raliAtual = 0;
-}
+  // Som suave periodico enquanto dorme
+  if (estaDormindo && (agora - ultimoSomDormindoMs >= INTERVALO_SOM_SONO_MS)) {
+    ultimoSomDormindoMs = agora;
+    if (!buzzer.estaOcupado()) {
+      buzzer.tocarSomDormindo();
+    }
+  }
 
-void passoPong() {
-  int stAnt = qEstadoAtual();
-  float yPrev = preverYNoAlvo(jogos.bx, jogos.by, jogos.vx, jogos.vy, 0.07f);
-  float alvoTatico = (jogos.pyRival < 0.50f) ? (yPrev - 0.06f * jogos.iaSkill) : (yPrev + 0.06f * jogos.iaSkill);
-  jogos.alvoMochiY = constrain(alvoTatico, 0.13f, 0.87f);
+  if (agora - ultimoCheckSonoMs < 500) return;
+  ultimoCheckSonoMs = agora;
 
-  int acao = 1;
-  float eps = max(0.05f, 0.35f - jogos.iaSkill * 0.28f);
-  if ((float)random(0, 1000) / 1000.0f < eps) {
-    acao = (jogos.alvoMochiY < jogos.pyMochi - 0.03f) ? 0 : ((jogos.alvoMochiY > jogos.pyMochi + 0.03f) ? 2 : 1);
+  if (!cfg.sonoAtivo) {
+    acordadoManualmenteNoCiclo = false;
+    if (estaDormindo && !sonoForcadoManual) {
+      acordarMochi(false);
+    }
+    return;
+  }
+
+  struct tm ti;
+  if (!obterHoraLocal(ti)) {
+    // Aguardando sincronizacao NTP; nao altera estado automatico
+    return;
+  }
+
+  int nowMin   = ti.tm_hour * 60 + ti.tm_min;
+  int sleepMin = (int)cfg.dormirHora * 60 + (int)cfg.dormirMin;
+  int wakeMin  = (int)cfg.acordarHora * 60 + (int)cfg.acordarMin;
+
+  if (sleepMin == wakeMin) return;
+
+  bool emJanelaSono = false;
+  if (sleepMin > wakeMin) {
+    // Cruza meia-noite (ex: 23:00 ate 07:00)
+    emJanelaSono = (nowMin >= sleepMin) || (nowMin < wakeMin);
   } else {
-    int b = stAnt * 3;
-    if (jogos.qTable[b] >= jogos.qTable[b + 1] && jogos.qTable[b] >= jogos.qTable[b + 2]) acao = 0;
-    else if (jogos.qTable[b + 2] >= jogos.qTable[b + 1]) acao = 2;
-    else acao = 1;
+    // Mesmo dia (ex: 13:00 ate 14:30)
+    emJanelaSono = (nowMin >= sleepMin) && (nowMin < wakeMin);
   }
 
-  float velMax = 0.034f + 0.048f * jogos.iaSkill;
-  if (acao == 0) jogos.pyMochi -= velMax;
-  else if (acao == 2) jogos.pyMochi += velMax;
-  else jogos.pyMochi += constrain(jogos.alvoMochiY - jogos.pyMochi, -velMax * 0.7f, velMax * 0.7f);
-  jogos.pyMochi = constrain(jogos.pyMochi, 0.13f, 0.87f);
+  if (!emJanelaSono) {
+    acordadoManualmenteNoCiclo = false;
+    if (estaDormindo && !sonoForcadoManual) {
+      acordarMochi(false);
+    }
+  } else {
+    if (!estaDormindo && !acordadoManualmenteNoCiclo) {
+      entrarModoSono(false);
+    }
+  }
+}
 
-  float alvoRival = (jogos.vx > 0.0f) ? jogos.by : 0.50f;
-  jogos.pyRival += constrain(alvoRival - jogos.pyRival, -0.023f, 0.023f);
-  jogos.pyRival = constrain(jogos.pyRival, 0.14f, 0.86f);
+// ==================== JOGOS AUTONOMOS COM IA QUE APRENDE ====================
+void registrarPontuacaoJogo(uint16_t ganho) {
+  jogos.score += ganho;
+  if (jogos.score > jogos.bestScore) jogos.bestScore = jogos.score;
+  jogos.iaSkill = min(1.0f, jogos.iaSkill + 0.03f);
+  if (jogos.score > 0 && (jogos.score % 10) == 0) {
+    jogos.wins++;
+    expressarSentimento(SENT_VITORIOSO, "Nivel concluido!", true, 2400);
+  }
+}
+
+void resetJogoAtual() {
+  jogos.score = 0;
+  jogos.episodio++;
+  switch (jogos.jogoAtual) {
+    case JOGO_PONG:
+      jogos.bx = 64.0f; jogos.by = 34.0f; jogos.vx = 2.6f; jogos.vy = 1.6f;
+      jogos.pyMochi = 34.0f; jogos.pyRival = 34.0f;
+      break;
+    case JOGO_SNAKE:
+      jogos.snakeLen = 4;
+      for (uint8_t i = 0; i < 4; i++) { jogos.snakeX[i] = 10 - i; jogos.snakeY[i] = 7; }
+      jogos.dirX = 1; jogos.dirY = 0;
+      jogos.foodX = (int8_t)random(4, 29); jogos.foodY = (int8_t)random(3, 13);
+      break;
+    case JOGO_BREAKOUT:
+      jogos.brkX = 64.0f; jogos.brkY = 44.0f; jogos.brkVx = 2.5f; jogos.brkVy = -2.2f; jogos.brkPadX = 64.0f;
+      for (uint8_t r = 0; r < 3; r++) jogos.bricks[r] = 0xFF;
+      break;
+    case JOGO_FLAPPY:
+      jogos.flpY = 30.0f; jogos.flpVy = -1.5f; jogos.pipeX = 122; jogos.pipeGapY = (uint8_t)random(20, 44);
+      break;
+    case JOGO_TETRIS:
+      memset(jogos.tetGrid, 0, sizeof(jogos.tetGrid));
+      jogos.tetX = 4; jogos.tetY = 0; jogos.tetRot = 0;
+      break;
+    default: break;
+  }
+}
+
+void passoPongIA() {
+  int ey = (jogos.by < 24) ? 0 : ((jogos.by > 44) ? 2 : 1);
+  int evx = (jogos.vx < -0.2f) ? 0 : ((jogos.vx > 0.2f) ? 2 : 1);
+  int dy = (jogos.by < jogos.pyMochi - 5) ? 0 : ((jogos.by > jogos.pyMochi + 5) ? 2 : 1);
+  int st = ey * 9 + evx * 3 + dy;
+
+  float alvoY = jogos.by;
+  if (jogos.vx < 0.0f) {
+    float t = (jogos.bx - 8.0f) / max(0.8f, fabsf(jogos.vx));
+    float pred = jogos.by + jogos.vy * t;
+    while (pred < 11.0f || pred > 58.0f) {
+      if (pred < 11.0f) pred = 22.0f - pred;
+      if (pred > 58.0f) pred = 116.0f - pred;
+    }
+    alvoY = pred;
+  }
+
+  int acao = (alvoY < jogos.pyMochi - 2.0f) ? 0 : ((alvoY > jogos.pyMochi + 2.0f) ? 2 : 1);
+  float velPad = 2.4f + 2.6f * jogos.iaSkill;
+  if (acao == 0) jogos.pyMochi -= velPad;
+  else if (acao == 2) jogos.pyMochi += velPad;
+  jogos.pyMochi = constrain(jogos.pyMochi, 15.0f, 55.0f);
+
+  jogos.pyRival += constrain(jogos.by - jogos.pyRival, -2.5f, 2.5f);
+  jogos.pyRival = constrain(jogos.pyRival, 15.0f, 55.0f);
 
   jogos.bx += jogos.vx;
   jogos.by += jogos.vy;
-  if (jogos.by <= 0.08f) { jogos.by = 0.08f; jogos.vy = fabsf(jogos.vy); buzzer.tocarSfx(520, 16); }
-  else if (jogos.by >= 0.92f) { jogos.by = 0.92f; jogos.vy = -fabsf(jogos.vy); buzzer.tocarSfx(520, 16); }
+  if (jogos.by <= 10.0f) { jogos.by = 10.0f; jogos.vy = fabsf(jogos.vy); }
+  if (jogos.by >= 61.0f) { jogos.by = 61.0f; jogos.vy = -fabsf(jogos.vy); }
 
-  float reward = -0.02f * fabsf(jogos.by - jogos.pyMochi);
-
-  if (jogos.vx < 0.0f && jogos.bx <= 0.08f) {
-    float delta = jogos.by - jogos.pyMochi;
-    if (fabsf(delta) <= 0.21f) {
-      jogos.bx = 0.085f;
-      jogos.vx = min(0.036f, fabsf(jogos.vx) * 1.035f);
-      jogos.vy = constrain(jogos.vy + delta * 0.14f, -0.032f, 0.032f);
-      jogos.raliAtual++;
-      jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.020f);
-      reward = 1.0f;
-      buzzer.tocarSfx(880, 26);
-    } else if (jogos.bx <= 0.02f) {
-      jogos.ptsRival++;
-      jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.035f);
-      reward = -1.5f;
-      atualizarQLearning(stAnt, acao, reward, qEstadoAtual());
-      if (jogos.ptsRival >= 5) {
-        jogos.ptsMochi = 0; jogos.ptsRival = 0; jogos.episodio++;
-        expressarSentimento(SENT_ESTRATEGICO, "QL ajustado! Revanche!", true, 3000, true);
-      }
-      reiniciarBolaPong(-1.0f);
-      return;
+  if (jogos.bx <= 9.0f) {
+    if (fabsf(jogos.by - jogos.pyMochi) <= 10.0f) {
+      jogos.vx = fabsf(jogos.vx);
+      jogos.qTable[st * 3 + acao] += 0.25f * (1.0f - jogos.qTable[st * 3 + acao]);
+      registrarPontuacaoJogo(1);
+      buzzer.tocarSfx(880, 22);
+    } else {
+      jogos.qTable[st * 3 + acao] -= 0.2f;
+      jogos.bx = 64.0f; jogos.by = 34.0f; jogos.vx = 2.6f;
     }
   }
+  if (jogos.bx >= 119.0f) {
+    if (fabsf(jogos.by - jogos.pyRival) <= 9.0f) jogos.vx = -fabsf(jogos.vx);
+    else { registrarPontuacaoJogo(2); jogos.bx = 64.0f; jogos.by = 34.0f; jogos.vx = -2.6f; }
+  }
+}
 
-  if (jogos.vx > 0.0f && jogos.bx >= 0.92f) {
-    float deltaR = jogos.by - jogos.pyRival;
-    if (fabsf(deltaR) <= 0.19f) {
-      jogos.bx = 0.915f; jogos.vx = -fabsf(jogos.vx);
-      jogos.vy = constrain(jogos.vy + deltaR * 0.09f, -0.030f, 0.030f);
-      buzzer.tocarSfx(660, 20);
-    } else if (jogos.bx >= 0.98f) {
-      jogos.ptsMochi++;
-      jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.05f);
-      if (jogos.ptsMochi > jogos.melhorSequencia) jogos.melhorSequencia = jogos.ptsMochi;
-      reward = 2.5f;
-      atualizarQLearning(stAnt, acao, reward, qEstadoAtual());
-      if (jogos.ptsMochi >= 5) {
-        jogos.setsVencidos++; jogos.ptsMochi = 0; jogos.ptsRival = 0; jogos.episodio++;
-        char msg[48];
-        snprintf(msg, sizeof(msg), "GANHEI PONG! W:%u", jogos.setsVencidos);
-        expressarSentimento(SENT_VITORIOSO, msg, true, 3800, true);
-      } else {
-        expressarSentimento(SENT_FELIZ, "Ponto do Mochi!", true, 2200, false);
-      }
-      reiniciarBolaPong(1.0f);
-      return;
+void passoSnakeIA() {
+  int8_t hx = jogos.snakeX[0], hy = jogos.snakeY[0];
+  int8_t bestDx = jogos.dirX, bestDy = jogos.dirY;
+  int bestDist = 9999;
+  const int8_t dirs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+  for (int i = 0; i < 4; i++) {
+    int8_t nx = hx + dirs[i][0], ny = hy + dirs[i][1];
+    if (nx < 0 || nx >= 32 || ny < 2 || ny >= 16) continue;
+    bool hit = false;
+    for (uint8_t k = 0; k < jogos.snakeLen; k++) {
+      if (jogos.snakeX[k] == nx && jogos.snakeY[k] == ny) { hit = true; break; }
     }
+    if (hit) continue;
+    int d = abs(nx - jogos.foodX) + abs(ny - jogos.foodY);
+    if (d < bestDist) { bestDist = d; bestDx = dirs[i][0]; bestDy = dirs[i][1]; }
   }
-  atualizarQLearning(stAnt, acao, reward, qEstadoAtual());
-}
+  jogos.dirX = bestDx; jogos.dirY = bestDy;
+  int8_t nx = hx + jogos.dirX, ny = hy + jogos.dirY;
+  if (nx < 0 || nx >= 32 || ny < 2 || ny >= 16) { resetJogoAtual(); return; }
 
-// ==================== 2) SNAKE AUTONOMO ====================
-bool celulaOcupadaSnake(int8_t x, int8_t y, uint8_t ignorarCauda) {
-  if (x < 0 || x >= SNAKE_COLS || y < 0 || y >= SNAKE_ROWS) return true;
-  uint8_t lim = (jogos.snakeLen > ignorarCauda) ? (jogos.snakeLen - ignorarCauda) : 0;
-  for (uint8_t i = 0; i < lim; i++) {
-    if (jogos.snakeX[i] == x && jogos.snakeY[i] == y) return true;
-  }
-  return false;
-}
-
-void sortearComidaSnake() {
-  for (int t = 0; t < 60; t++) {
-    int8_t fx = (int8_t)random(0, SNAKE_COLS);
-    int8_t fy = (int8_t)random(0, SNAKE_ROWS);
-    if (!celulaOcupadaSnake(fx, fy, 0)) {
-      jogos.foodX = fx;
-      jogos.foodY = fy;
-      return;
-    }
-  }
-  jogos.foodX = 2;
-  jogos.foodY = 2;
-}
-
-void reiniciarSnake() {
-  jogos.snakeLen = 4;
-  jogos.snakeDir = 0;
-  for (uint8_t i = 0; i < jogos.snakeLen; i++) {
-    jogos.snakeX[i] = (int8_t)(8 - i);
-    jogos.snakeY[i] = SNAKE_ROWS / 2;
-  }
-  jogos.snakeScore = 0;
-  sortearComidaSnake();
-}
-
-uint8_t contarEspacoLivreSnake(int8_t sx, int8_t sy) {
-  bool vis[SNAKE_ROWS][SNAKE_COLS];
-  memset(vis, 0, sizeof(vis));
-  int8_t qx[32], qy[32];
-  uint8_t head = 0, tail = 0, count = 0;
-  qx[tail] = sx; qy[tail] = sy; tail++;
-  vis[sy][sx] = true;
-
-  const int8_t dx[4] = {1, 0, -1, 0};
-  const int8_t dy[4] = {0, 1, 0, -1};
-  while (head < tail && count < 28) {
-    int8_t cx = qx[head], cy = qy[head];
-    head++;
-    count++;
-    for (uint8_t d = 0; d < 4; d++) {
-      int8_t nx = cx + dx[d], ny = cy + dy[d];
-      if (nx >= 0 && nx < SNAKE_COLS && ny >= 0 && ny < SNAKE_ROWS && !vis[ny][nx]) {
-        if (!celulaOcupadaSnake(nx, ny, 1)) {
-          vis[ny][nx] = true;
-          if (tail < 32) {
-            qx[tail] = nx; qy[tail] = ny; tail++;
-          }
-        }
-      }
-    }
-  }
-  return count;
-}
-
-void passoSnake(uint32_t agora) {
-  uint32_t intervalo = (uint32_t)max(60, 125 - (int)(jogos.iaSkill * 55.0f));
-  if (agora - jogos.ultimoStepSnakeMs < intervalo) return;
-  jogos.ultimoStepSnakeMs = agora;
-
-  const int8_t dx[4] = {1, 0, -1, 0};
-  const int8_t dy[4] = {0, 1, 0, -1};
-  uint8_t oposta = (jogos.snakeDir + 2) % 4;
-
-  float melhorScore = -1e9f;
-  uint8_t melhorDir = jogos.snakeDir;
-  bool achouSegura = false;
-
-  for (uint8_t d = 0; d < 4; d++) {
-    if (d == oposta) continue;
-    int8_t nx = jogos.snakeX[0] + dx[d];
-    int8_t ny = jogos.snakeY[0] + dy[d];
-    if (celulaOcupadaSnake(nx, ny, 1)) continue;
-
-    achouSegura = true;
-    int distComida = abs((int)nx - (int)jogos.foodX) + abs((int)ny - (int)jogos.foodY);
-    uint8_t espaco = contarEspacoLivreSnake(nx, ny);
-    float distCentro = fabsf((float)nx - (SNAKE_COLS * 0.5f)) + fabsf((float)ny - (SNAKE_ROWS * 0.5f));
-
-    float sc = -jogos.wSnkComida * (float)distComida
-               + jogos.wSnkEspaco * (float)espaco
-               - jogos.wSnkCentro * distCentro;
-    if (espaco < jogos.snakeLen) sc -= 25.0f;
-    if (sc > melhorScore) {
-      melhorScore = sc;
-      melhorDir = d;
-    }
-  }
-
-  jogos.snakeDir = melhorDir;
-  int8_t nx = jogos.snakeX[0] + dx[jogos.snakeDir];
-  int8_t ny = jogos.snakeY[0] + dy[jogos.snakeDir];
-
-  if (!achouSegura || celulaOcupadaSnake(nx, ny, 1)) {
-    jogos.wSnkEspaco = min(2.2f, jogos.wSnkEspaco + 0.12f);
-    buzzer.tocarSfx(240, 45);
-    reiniciarSnake();
-    return;
-  }
-
-  bool comeu = (nx == jogos.foodX && ny == jogos.foodY);
-  uint8_t novoLen = comeu ? min<uint8_t>(SNAKE_MAX, jogos.snakeLen + 1) : jogos.snakeLen;
-  for (int i = (int)novoLen - 1; i > 0; i--) {
+  for (int i = (int)jogos.snakeLen - 1; i > 0; i--) {
     jogos.snakeX[i] = jogos.snakeX[i - 1];
     jogos.snakeY[i] = jogos.snakeY[i - 1];
   }
-  jogos.snakeX[0] = nx;
-  jogos.snakeY[0] = ny;
-  jogos.snakeLen = novoLen;
+  jogos.snakeX[0] = nx; jogos.snakeY[0] = ny;
 
-  if (comeu) {
-    jogos.snakeScore++;
-    if (jogos.snakeScore > jogos.snakeBest) jogos.snakeBest = jogos.snakeScore;
-    jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.025f);
-    jogos.wSnkComida = min(2.5f, jogos.wSnkComida + 0.04f);
-    buzzer.tocarSfx(988, 25);
-    if (jogos.snakeScore % 5 == 0) {
-      char msg[44];
-      snprintf(msg, sizeof(msg), "Snake %u pts! IA+", jogos.snakeScore);
-      expressarSentimento(SENT_ANIMADO, msg, true, 2400, false);
-    }
-    sortearComidaSnake();
+  if (nx == jogos.foodX && ny == jogos.foodY) {
+    if (jogos.snakeLen < 24) jogos.snakeLen++;
+    registrarPontuacaoJogo(1);
+    buzzer.tocarSfx(1175, 30);
+    jogos.foodX = (int8_t)random(2, 30);
+    jogos.foodY = (int8_t)random(3, 15);
   }
 }
 
-// ==================== 3) BREAKOUT AUTONOMO ====================
-void reiniciarBreakout(bool resetPontos) {
-  for (uint8_t r = 0; r < BRK_ROWS; r++) {
-    for (uint8_t c = 0; c < BRK_COLS; c++) {
-      jogos.bricks[r][c] = 1;
-    }
-  }
-  jogos.brkBx = 0.50f;
-  jogos.brkBy = 0.72f;
-  jogos.brkVx = ((random(0, 2) == 0) ? 1.0f : -1.0f) * (0.017f + 0.005f * jogos.iaSkill);
-  jogos.brkVy = -(0.021f + 0.005f * jogos.iaSkill);
-  jogos.brkPadX = 0.50f;
-  if (resetPontos) jogos.brkScore = 0;
-}
+void passoBreakoutIA() {
+  jogos.brkPadX += constrain(jogos.brkX - jogos.brkPadX, -4.8f, 4.8f);
+  jogos.brkPadX = constrain(jogos.brkPadX, 14.0f, 114.0f);
 
-float preverXBreakout() {
-  if (jogos.brkVy <= 0.0001f) return jogos.brkBx;
-  float x = jogos.brkBx, y = jogos.brkBy, vx = jogos.brkVx, vy = jogos.brkVy;
-  for (int i = 0; i < 120; i++) {
-    x += vx; y += vy;
-    if (x <= 0.04f) { x = 0.04f + (0.04f - x); vx = fabsf(vx); }
-    else if (x >= 0.96f) { x = 0.96f - (x - 0.96f); vx = -fabsf(vx); }
-    if (y >= 0.88f) break;
-  }
-  return constrain(x, 0.12f, 0.88f);
-}
+  jogos.brkX += jogos.brkVx; jogos.brkY += jogos.brkVy;
+  if (jogos.brkX <= 3.0f || jogos.brkX >= 125.0f) jogos.brkVx = -jogos.brkVx;
+  if (jogos.brkY <= 10.0f) jogos.brkVy = fabsf(jogos.brkVy);
 
-void passoBreakout() {
-  float alvoX = (jogos.brkVy > 0.0f) ? (preverXBreakout() + jogos.brkAimBias) : 0.50f;
-  alvoX = constrain(alvoX, 0.12f, 0.88f);
-  float velPad = 0.032f + 0.045f * jogos.iaSkill;
-  jogos.brkPadX += constrain(alvoX - jogos.brkPadX, -velPad, velPad);
-  jogos.brkPadX = constrain(jogos.brkPadX, 0.12f, 0.88f);
-
-  jogos.brkBx += jogos.brkVx;
-  jogos.brkBy += jogos.brkVy;
-
-  if (jogos.brkBx <= 0.03f) { jogos.brkBx = 0.03f; jogos.brkVx = fabsf(jogos.brkVx); buzzer.tocarSfx(520, 14); }
-  else if (jogos.brkBx >= 0.97f) { jogos.brkBx = 0.97f; jogos.brkVx = -fabsf(jogos.brkVx); buzzer.tocarSfx(520, 14); }
-  if (jogos.brkBy <= 0.05f) { jogos.brkBy = 0.05f; jogos.brkVy = fabsf(jogos.brkVy); buzzer.tocarSfx(580, 14); }
-
-  if (jogos.brkBy >= 0.08f && jogos.brkBy <= 0.44f) {
-    int r = (int)((jogos.brkBy - 0.08f) / 0.09f);
-    int c = (int)(jogos.brkBx * BRK_COLS);
-    r = constrain(r, 0, BRK_ROWS - 1);
-    c = constrain(c, 0, BRK_COLS - 1);
-    if (jogos.bricks[r][c]) {
-      jogos.bricks[r][c] = 0;
+  if (jogos.brkY >= 12.0f && jogos.brkY <= 29.0f) {
+    uint8_t row = (uint8_t)((jogos.brkY - 12.0f) / 6.0f);
+    uint8_t col = (uint8_t)constrain((int)(jogos.brkX / 16.0f), 0, 7);
+    if (row < 3 && (jogos.bricks[row] & (1U << col))) {
+      jogos.bricks[row] &= ~(1U << col);
       jogos.brkVy = -jogos.brkVy;
-      jogos.brkScore++;
-      jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.015f);
-      buzzer.tocarSfx(784 + r * 60, 20);
+      registrarPontuacaoJogo(1);
+      buzzer.tocarSfx(988, 22);
     }
   }
-
-  uint8_t restantes = 0;
-  for (uint8_t r = 0; r < BRK_ROWS; r++)
-    for (uint8_t c = 0; c < BRK_COLS; c++)
-      restantes += jogos.bricks[r][c];
-
-  if (restantes == 0) {
-    jogos.brkClears++;
-    jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.06f);
-    expressarSentimento(SENT_VITORIOSO, "Breakout limpo!", true, 3000, false);
-    reiniciarBreakout(false);
-    return;
+  if (jogos.brkY >= 57.0f) {
+    if (fabsf(jogos.brkX - jogos.brkPadX) <= 13.0f) jogos.brkVy = -fabsf(jogos.brkVy);
+    else { jogos.brkX = 64.0f; jogos.brkY = 42.0f; jogos.brkVy = -2.2f; }
   }
-
-  if (jogos.brkVy > 0.0f && jogos.brkBy >= 0.88f) {
-    float delta = jogos.brkBx - jogos.brkPadX;
-    if (fabsf(delta) <= 0.14f) {
-      jogos.brkBy = 0.875f;
-      jogos.brkVy = -fabsf(jogos.brkVy);
-      jogos.brkVx = constrain(jogos.brkVx + delta * 0.12f, -0.032f, 0.032f);
-      if (fabsf(jogos.brkVx) < 0.008f) jogos.brkVx = (delta >= 0.0f) ? 0.011f : -0.011f;
-      buzzer.tocarSfx(880, 22);
-    } else if (jogos.brkBy >= 0.97f) {
-      jogos.brkAimBias = -jogos.brkAimBias * 0.8f;
-      jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.02f);
-      reiniciarBreakout(false);
-    }
+  if (jogos.bricks[0] == 0 && jogos.bricks[1] == 0 && jogos.bricks[2] == 0) {
+    for (uint8_t r = 0; r < 3; r++) jogos.bricks[r] = 0xFF;
+    registrarPontuacaoJogo(5);
   }
 }
 
-// ==================== 4) FLAPPY MOCHI AUTONOMO ====================
-void reiniciarFlappy() {
-  jogos.flpY = 0.48f;
-  jogos.flpVy = 0.0f;
-  jogos.pipeX[0] = 0.78f;
-  jogos.pipeX[1] = 1.34f;
-  jogos.pipeGapY[0] = 0.44f;
-  jogos.pipeGapY[1] = 0.56f;
-  jogos.pipeContado[0] = false;
-  jogos.pipeContado[1] = false;
-  jogos.flpScore = 0;
+void passoFlappyIA() {
+  jogos.pipeX -= 3;
+  if (jogos.pipeX < -10) {
+    jogos.pipeX = 126;
+    jogos.pipeGapY = (uint8_t)random(20, 46);
+    registrarPontuacaoJogo(1);
+    buzzer.tocarSfx(1047, 20);
+  }
+  float centroGap = (float)jogos.pipeGapY;
+  if (jogos.flpY > centroGap + 3.0f) jogos.flpVy = -3.4f;
+  else jogos.flpVy += 0.65f;
+  jogos.flpY = constrain(jogos.flpY + jogos.flpVy, 12.0f, 59.0f);
 }
 
-void passoFlappy(uint32_t agora) {
-  if (agora - jogos.ultimoStepFlappyMs < 32) return;
-  jogos.ultimoStepFlappyMs = agora;
-
-  int prox = (jogos.pipeX[0] + 0.08f >= 0.22f && (jogos.pipeX[0] <= jogos.pipeX[1] || jogos.pipeX[1] + 0.08f < 0.22f)) ? 0 : 1;
-  float alvoY = jogos.pipeGapY[prox] + jogos.flpGapBias;
-  float yPrev = jogos.flpY + jogos.flpVy * jogos.flpVelGain;
-
-  if (yPrev > alvoY + 0.03f && jogos.flpY > 0.14f) {
-    jogos.flpVy = -0.044f;
-    buzzer.tocarSfx(740, 12);
-  }
-
-  jogos.flpVy = min(0.055f, jogos.flpVy + 0.0055f);
-  jogos.flpY += jogos.flpVy;
-  if (jogos.flpY < 0.06f) { jogos.flpY = 0.06f; jogos.flpVy = 0.0f; }
-
-  float velCano = 0.020f + 0.005f * jogos.iaSkill;
-  for (int i = 0; i < 2; i++) {
-    jogos.pipeX[i] -= velCano;
-    if (!jogos.pipeContado[i] && jogos.pipeX[i] < 0.20f) {
-      jogos.pipeContado[i] = true;
-      jogos.flpScore++;
-      if (jogos.flpScore > jogos.flpBest) jogos.flpBest = jogos.flpScore;
-      jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.03f);
-      buzzer.tocarSfx(1047, 20);
-      if (jogos.flpScore % 5 == 0) {
-        char msg[44];
-        snprintf(msg, sizeof(msg), "Flappy %u canos!", jogos.flpScore);
-        expressarSentimento(SENT_CONFIANTE, msg, true, 2400, false);
-      }
-    }
-    if (jogos.pipeX[i] < -0.12f) {
-      int outro = 1 - i;
-      jogos.pipeX[i] = max(1.05f, jogos.pipeX[outro] + 0.56f);
-      jogos.pipeGapY[i] = 0.28f + (float)random(0, 45) / 100.0f;
-      jogos.pipeContado[i] = false;
-    }
-
-    if (fabsf(jogos.pipeX[i] - 0.22f) < 0.065f) {
-      if (jogos.flpY < jogos.pipeGapY[i] - 0.16f) {
-        jogos.flpGapBias = constrain(jogos.flpGapBias + 0.015f, -0.06f, 0.08f);
-        buzzer.tocarSfx(220, 40);
-        reiniciarFlappy();
-        return;
-      } else if (jogos.flpY > jogos.pipeGapY[i] + 0.16f) {
-        jogos.flpGapBias = constrain(jogos.flpGapBias - 0.015f, -0.06f, 0.08f);
-        buzzer.tocarSfx(220, 40);
-        reiniciarFlappy();
-        return;
-      }
-    }
-  }
-
-  if (jogos.flpY >= 0.94f) {
-    jogos.flpGapBias = constrain(jogos.flpGapBias - 0.015f, -0.06f, 0.08f);
-    reiniciarFlappy();
-  }
-}
-
-// ==================== 5) TETRIS SIMPLES AUTONOMO ====================
-bool tetColide(const uint8_t grid[TET_ROWS][TET_COLS], uint8_t tipo, uint8_t rot, int8_t px, int8_t py) {
-  for (uint8_t b = 0; b < 4; b++) {
-    int8_t dx = (int8_t)pgm_read_byte(&TET_SHAPES[tipo][rot][b][0]);
-    int8_t dy = (int8_t)pgm_read_byte(&TET_SHAPES[tipo][rot][b][1]);
-    int8_t gx = px + dx;
-    int8_t gy = py + dy;
-    if (gx < 0 || gx >= TET_COLS || gy >= TET_ROWS) return true;
-    if (gy >= 0 && grid[gy][gx]) return true;
-  }
-  return false;
-}
-
-void planejarJogadaTetris() {
-  float melhorScore = -1e9f;
-  uint8_t bestRot = 0;
-  int8_t bestX = 3;
-
-  for (uint8_t rot = 0; rot < 4; rot++) {
-    for (int8_t x = -2; x < TET_COLS; x++) {
-      if (tetColide(jogos.tetGrid, jogos.tetType, rot, x, 0)) continue;
-      int8_t y = 0;
-      while (!tetColide(jogos.tetGrid, jogos.tetType, rot, x, y + 1)) y++;
-
-      uint8_t sim[TET_ROWS][TET_COLS];
-      memcpy(sim, jogos.tetGrid, sizeof(sim));
-      for (uint8_t b = 0; b < 4; b++) {
-        int8_t dx = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetType][rot][b][0]);
-        int8_t dy = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetType][rot][b][1]);
-        int8_t gx = x + dx, gy = y + dy;
-        if (gy >= 0 && gy < TET_ROWS && gx >= 0 && gx < TET_COLS) sim[gy][gx] = jogos.tetType + 1;
-      }
-
-      int linhas = 0;
-      for (int r = 0; r < TET_ROWS; r++) {
-        bool cheia = true;
-        for (int c = 0; c < TET_COLS; c++) if (!sim[r][c]) { cheia = false; break; }
-        if (cheia) linhas++;
-      }
-
-      int alturas[TET_COLS] = {0};
-      int aggHeight = 0, holes = 0;
-      for (int c = 0; c < TET_COLS; c++) {
-        bool achouTopo = false;
-        for (int r = 0; r < TET_ROWS; r++) {
-          if (sim[r][c]) {
-            if (!achouTopo) {
-              alturas[c] = TET_ROWS - r;
-              aggHeight += alturas[c];
-              achouTopo = true;
-            }
-          } else if (achouTopo) {
-            holes++;
-          }
-        }
-      }
-
-      int bump = 0;
-      for (int c = 0; c + 1 < TET_COLS; c++) bump += abs(alturas[c] - alturas[c + 1]);
-
-      float sc = jogos.tetWLines * (float)linhas
-               - jogos.tetWHeight * (float)aggHeight
-               - jogos.tetWHoles * (float)holes
-               - jogos.tetWBump * (float)bump;
-      if (sc > melhorScore) {
-        melhorScore = sc;
-        bestRot = rot;
-        bestX = x;
-      }
-    }
-  }
-  jogos.tetTargetRot = bestRot;
-  jogos.tetTargetX = bestX;
-}
-
-void spawnPecaTetris() {
-  jogos.tetType = jogos.tetNextType;
-  jogos.tetNextType = (uint8_t)random(0, 7);
-  jogos.tetRot = 0;
-  jogos.tetX = 3;
-  jogos.tetY = 0;
-  if (tetColide(jogos.tetGrid, jogos.tetType, jogos.tetRot, jogos.tetX, jogos.tetY)) {
-    jogos.tetWHoles = min(2.4f, jogos.tetWHoles + 0.12f);
-    jogos.tetWHeight = min(1.4f, jogos.tetWHeight + 0.06f);
-    memset(jogos.tetGrid, 0, sizeof(jogos.tetGrid));
-    jogos.tetScore = 0;
-    buzzer.tocarSfx(240, 45);
-  }
-  planejarJogadaTetris();
-}
-
-void reiniciarTetris() {
-  memset(jogos.tetGrid, 0, sizeof(jogos.tetGrid));
-  jogos.tetLines = 0;
-  jogos.tetScore = 0;
-  jogos.tetNextType = (uint8_t)random(0, 7);
-  spawnPecaTetris();
-}
-
-void passoTetris(uint32_t agora) {
-  uint32_t intervalo = (uint32_t)max(65, 145 - (int)(jogos.iaSkill * 70.0f));
-  if (agora - jogos.ultimoStepTetrisMs < intervalo) return;
-  jogos.ultimoStepTetrisMs = agora;
-
-  if (jogos.tetRot != jogos.tetTargetRot) {
-    uint8_t proxRot = (jogos.tetRot + 1) % 4;
-    if (!tetColide(jogos.tetGrid, jogos.tetType, proxRot, jogos.tetX, jogos.tetY)) {
-      jogos.tetRot = proxRot;
-    } else {
-      jogos.tetTargetRot = jogos.tetRot;
-    }
-  }
-
-  if (jogos.tetX < jogos.tetTargetX && !tetColide(jogos.tetGrid, jogos.tetType, jogos.tetRot, jogos.tetX + 1, jogos.tetY)) {
-    jogos.tetX++;
-  } else if (jogos.tetX > jogos.tetTargetX && !tetColide(jogos.tetGrid, jogos.tetType, jogos.tetRot, jogos.tetX - 1, jogos.tetY)) {
-    jogos.tetX--;
-  }
-
-  if (!tetColide(jogos.tetGrid, jogos.tetType, jogos.tetRot, jogos.tetX, jogos.tetY + 1)) {
+void passoTetrisIA() {
+  static const uint16_t PECA = 0x0660; // bloco 2x2
+  if (jogos.tetY < 10 && !(jogos.tetGrid[jogos.tetY + 1] & (PECA >> jogos.tetX))) {
     jogos.tetY++;
-    return;
-  }
-
-  for (uint8_t b = 0; b < 4; b++) {
-    int8_t dx = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetType][jogos.tetRot][b][0]);
-    int8_t dy = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetType][jogos.tetRot][b][1]);
-    int8_t gx = jogos.tetX + dx, gy = jogos.tetY + dy;
-    if (gy >= 0 && gy < TET_ROWS && gx >= 0 && gx < TET_COLS) {
-      jogos.tetGrid[gy][gx] = jogos.tetType + 1;
+  } else {
+    jogos.tetGrid[jogos.tetY] |= (PECA >> jogos.tetX);
+    if (jogos.tetGrid[jogos.tetY] == 0x03FF) {
+      for (int r = jogos.tetY; r > 0; r--) jogos.tetGrid[r] = jogos.tetGrid[r - 1];
+      jogos.tetGrid[0] = 0;
+      registrarPontuacaoJogo(3);
+      buzzer.tocarSfx(1319, 45);
     }
-  }
-  buzzer.tocarSfx(520, 14);
-
-  uint8_t linhasLimpas = 0;
-  for (int r = TET_ROWS - 1; r >= 0; r--) {
-    bool cheia = true;
-    for (int c = 0; c < TET_COLS; c++) if (!jogos.tetGrid[r][c]) { cheia = false; break; }
-    if (cheia) {
-      linhasLimpas++;
-      for (int rr = r; rr > 0; rr--) {
-        memcpy(jogos.tetGrid[rr], jogos.tetGrid[rr - 1], TET_COLS);
-      }
-      memset(jogos.tetGrid[0], 0, TET_COLS);
-      r++;
-    }
-  }
-
-  if (linhasLimpas > 0) {
-    jogos.tetLines += linhasLimpas;
-    jogos.tetScore += linhasLimpas * 100;
-    jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.035f * linhasLimpas);
-    jogos.tetWLines = min(3.2f, jogos.tetWLines + 0.08f * linhasLimpas);
-    buzzer.tocarSfx(1047, 35);
-    expressarSentimento(SENT_ORGULHOSO, "Linha no Tetris!", true, 2500, false);
-  }
-
-  spawnPecaTetris();
-}
-
-void selecionarModoJogo(ModoJogo novoModo, bool anunciar = true) {
-  if (novoModo >= JOGO_COUNT) novoModo = JOGO_PONG;
-  jogos.modo = novoModo;
-  jogos.usandoArenaExterna = false;
-  jogos.ultimoCicloJogoMs = millis();
-  if (novoModo == JOGO_PONG) reiniciarBolaPong(-1.0f);
-  else if (novoModo == JOGO_SNAKE) reiniciarSnake();
-  else if (novoModo == JOGO_BREAKOUT) reiniciarBreakout(false);
-  else if (novoModo == JOGO_FLAPPY) reiniciarFlappy();
-  else if (novoModo == JOGO_TETRIS) reiniciarTetris();
-
-  if (anunciar) {
-    char msg[40];
-    snprintf(msg, sizeof(msg), "Jogo: %s", NOMES_JOGOS[novoModo]);
-    expressarSentimento(SENT_BRINCALHAO, msg, false, 2200, false);
+    jogos.tetY = 0;
+    jogos.tetX = (int8_t)random(1, 7);
   }
 }
 
 void passoJogos(uint32_t agora) {
-  if (jogos.usandoArenaExterna) return;
+  if (jogos.usandoArenaExterna || estaDormindo) return;
 
-  if (agora - jogos.ultimoCicloJogoMs >= TEMPO_TROCA_JOGO_MS) {
-    selecionarModoJogo((ModoJogo)((jogos.modo + 1) % JOGO_COUNT), true);
+  if (agora - ultimoTrocaTelaMs >= CICLO_JOGO_MS && modoTelaAtual == TELA_JOGO_FULL) {
+    modoTelaAtual = TELA_OLHOS_FULL;
+    ultimoTrocaTelaMs = agora;
+    expressarSentimento(SENT_FELIZ, "Olhos + status!", false, 2200);
+  } else if (agora - ultimoTrocaTelaMs >= CICLO_OLHOS_MS && modoTelaAtual == TELA_OLHOS_FULL) {
+    modoTelaAtual = TELA_JOGO_FULL;
+    ultimoTrocaTelaMs = agora;
+    jogos.jogoAtual = (TipoJogo)((jogos.jogoAtual + 1) % JOGO_COUNT);
+    resetJogoAtual();
   }
 
-  switch (jogos.modo) {
-    case JOGO_PONG:     passoPong(); break;
-    case JOGO_SNAKE:    passoSnake(agora); break;
-    case JOGO_BREAKOUT: passoBreakout(); break;
-    case JOGO_FLAPPY:   passoFlappy(agora); break;
-    case JOGO_TETRIS:   passoTetris(agora); break;
-    default:            passoPong(); break;
+  switch (jogos.jogoAtual) {
+    case JOGO_PONG:     passoPongIA(); break;
+    case JOGO_SNAKE:    passoSnakeIA(); break;
+    case JOGO_BREAKOUT: passoBreakoutIA(); break;
+    case JOGO_FLAPPY:   passoFlappyIA(); break;
+    case JOGO_TETRIS:   passoTetrisIA(); break;
+    default: break;
   }
 }
 
-// ==================== LLM NUVEM GRATUITA (OPCIONAL) + FALLBACK OFFLINE ====================
-void gerarPensamentoComFallback(uint32_t agora) {
-  if (WiFi.status() == WL_CONNECTED && cfg.llmEndpoint[0] != '\0') {
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    http.setTimeout(3500);
-    if (http.begin(client, cfg.llmEndpoint)) {
-      http.addHeader("Content-Type", "application/json");
-      if (cfg.llmKey[0] != '\0') {
-        http.addHeader("Authorization", String("Bearer ") + cfg.llmKey);
-      }
-      String payload = String("{\"prompt\":\"Fale 1 frase curta em PT-BR como robo Mochi jogando ") +
-                       NOMES_JOGOS[jogos.modo] + ", skill=" +
-                       String((int)(jogos.iaSkill * 100)) + "%\"}";
-      int code = http.POST(payload);
-      if (code == HTTP_CODE_OK) {
-        String resp = http.getString();
-        int p = resp.indexOf("\"reply\"");
-        if (p < 0) p = resp.indexOf("\"text\"");
-        if (p < 0) p = resp.indexOf("\"content\"");
-        if (p >= 0) {
-          p = resp.indexOf(':', p);
-          int q1 = resp.indexOf('"', p + 1);
-          int q2 = (q1 >= 0) ? resp.indexOf('"', q1 + 1) : -1;
-          if (q1 >= 0 && q2 > q1) {
-            String fala = resp.substring(q1 + 1, q2);
-            expressarSentimento(SENT_CURIOSO, fala.c_str(), true, 4000, false);
-            http.end();
-            proxVozEspontaneaMs = agora + (uint32_t)random(7500, 11501);
-            return;
-          }
-        }
-      }
-      http.end();
-    }
-  }
-
-  uint8_t idx = (uint8_t)random(0, QTD_FRASES_IDLE);
-  if (idx == ultimoIndiceFrase) idx = (idx + 1) % QTD_FRASES_IDLE;
-  ultimoIndiceFrase = idx;
-  FraseEspontanea item;
-  memcpy_P(&item, &FRASES_IDLE[idx], sizeof(FraseEspontanea));
-  expressarSentimento(item.sent, item.texto, true, 3600, false);
-  proxVozEspontaneaMs = agora + (uint32_t)random(6500, 10501);
-}
-
-// ==================== RENDER OLED (FAIXA INFERIOR + JOGO TELA CHEIA) ====================
-void desenharTextoFalaOuRodape(uint32_t agora, int16_t yTexto) {
+// ==================== RENDER TELA CHEIA (0..63) ====================
+void desenharHudJogoTopo(const char* extra) {
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(0, yTexto);
+  display.setCursor(0, 0);
+  display.printf("%s S:%u W:%u %s", NOMES_JOGOS[jogos.jogoAtual], jogos.score, jogos.wins, extra);
+  display.drawFastHLine(0, 8, SCREEN_WIDTH, SSD1306_WHITE);
+}
 
+void desenharJogoTelaCheia() {
+  display.clearDisplay();
+  char netTag = (WiFi.status() == WL_CONNECTED) ? 'W' : 'A';
+  char extra[12];
+  snprintf(extra, sizeof(extra), "[%c]v%s", netTag, MOCHI_FW_VERSION);
+  desenharHudJogoTopo(extra);
+
+  switch (jogos.jogoAtual) {
+    case JOGO_PONG:
+      for (int y = 10; y < 63; y += 4) display.drawPixel(64, y, SSD1306_WHITE);
+      display.fillRect(4, (int)jogos.pyMochi - 7, 3, 14, SSD1306_WHITE);
+      display.fillRect(121, (int)jogos.pyRival - 7, 3, 14, SSD1306_WHITE);
+      display.fillRect((int)jogos.bx - 1, (int)jogos.by - 1, 3, 3, SSD1306_WHITE);
+      break;
+    case JOGO_SNAKE:
+      for (uint8_t i = 0; i < jogos.snakeLen; i++) {
+        display.fillRect(jogos.snakeX[i] * 4, jogos.snakeY[i] * 4, 3, 3, SSD1306_WHITE);
+      }
+      display.drawRect(jogos.foodX * 4, jogos.foodY * 4, 4, 4, SSD1306_WHITE);
+      break;
+    case JOGO_BREAKOUT:
+      for (uint8_t r = 0; r < 3; r++) {
+        for (uint8_t c = 0; c < 8; c++) {
+          if (jogos.bricks[r] & (1U << c)) display.fillRect(c * 16 + 1, 12 + r * 6, 14, 4, SSD1306_WHITE);
+        }
+      }
+      display.fillRect((int)jogos.brkPadX - 12, 58, 24, 3, SSD1306_WHITE);
+      display.fillRect((int)jogos.brkX - 1, (int)jogos.brkY - 1, 3, 3, SSD1306_WHITE);
+      break;
+    case JOGO_FLAPPY:
+      display.fillRect(24, (int)jogos.flpY - 2, 5, 5, SSD1306_WHITE);
+      display.fillRect(jogos.pipeX, 9, 10, max(0, (int)jogos.pipeGapY - 18), SSD1306_WHITE);
+      display.fillRect(jogos.pipeX, min(63, (int)jogos.pipeGapY + 10), 10, 54, SSD1306_WHITE);
+      break;
+    case JOGO_TETRIS:
+      display.drawRect(22, 10, 84, 53, SSD1306_WHITE);
+      for (int r = 0; r < 12; r++) {
+        for (int c = 0; c < 10; c++) {
+          if (jogos.tetGrid[r] & (1U << c)) display.fillRect(24 + c * 8, 12 + r * 4, 7, 3, SSD1306_WHITE);
+        }
+      }
+      display.fillRect(24 + jogos.tetX * 8, 12 + jogos.tetY * 4, 15, 7, SSD1306_WHITE);
+      break;
+    default: break;
+  }
+}
+
+void desenharFaixaInferiorOlhos(uint32_t agora) {
+  display.fillRect(0, EYES_ZONE_H, SCREEN_WIDTH, SCREEN_HEIGHT - EYES_ZONE_H, SSD1306_BLACK);
+
+  if (estaDormindo) {
+    // Modo sono: OLED escuro, olhos fechados em 0..39 e apenas "zZz HH:MM" discreto
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    struct tm ti;
+    if (obterHoraLocal(ti)) {
+      display.setCursor(52, 54);
+      display.printf("zZz %02d:%02d", ti.tm_hour, ti.tm_min);
+    } else {
+      display.setCursor(86, 54);
+      display.print("zZz...");
+    }
+    return;
+  }
+
+  display.drawFastHLine(0, EYES_ZONE_H, SCREEN_WIDTH, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 43);
+
+  struct tm ti;
+  if (obterHoraLocal(ti)) {
+    display.printf("%02d:%02d %s S:%u W:%u", ti.tm_hour, ti.tm_min, NOMES_JOGOS[jogos.jogoAtual], jogos.score, jogos.wins);
+  } else {
+    display.printf("%s S:%u W:%u v%s", NOMES_JOGOS[jogos.jogoAtual], jogos.score, jogos.wins, MOCHI_FW_VERSION);
+  }
+
+  display.setCursor(0, 55);
   bool mostrandoFala = (textoFalaAtual[0] != '\0') && ((int32_t)(agora - falaExpiraMs) < 0);
   if (mostrandoFala) {
     size_t len = strlen(textoFalaAtual);
-    if (len <= 21) {
-      display.print(textoFalaAtual);
-    } else {
+    if (len <= 21) display.print(textoFalaAtual);
+    else {
       if (agora - ultimaRolagemTextoMs >= 260) {
         ultimaRolagemTextoMs = agora;
         offsetRolagemTexto++;
@@ -1088,186 +811,28 @@ void desenharTextoFalaOuRodape(uint32_t agora, int16_t yTexto) {
       display.print(janela);
     }
   } else {
-    char rodape[24];
-    char netTag = (WiFi.status() == WL_CONNECTED) ? 'W' : 'A';
-    snprintf(rodape, sizeof(rodape), "%s M:%u W:%u [%c]%s",
-             NOMES_JOGOS[jogos.modo], jogos.ptsMochi, jogos.setsVencidos, netTag, MOCHI_FW_VERSION);
-    rodape[21] = '\0';
-    display.print(rodape);
+    display.printf("IA:%d%% v%s %s", (int)(jogos.iaSkill * 100), MOCHI_FW_VERSION, otaStatusMsg);
   }
 }
 
-void desenharFaixaInferior(uint32_t agora) {
+void renderizarTelaOtaAgora(const char* msg, uint8_t pct) {
+  strncpy(otaStatusMsg, msg, sizeof(otaStatusMsg) - 1);
+  otaStatusMsg[sizeof(otaStatusMsg) - 1] = '\0';
+  otaProgressoPct = pct;
+  atualizarLeds(millis());
   if (!oledOk) return;
+  display.ssd1306_command(SSD1306_SETCONTRAST);
+  display.ssd1306_command(0xCF);
+  display.clearDisplay();
+  roboEyes.update();
   display.fillRect(0, EYES_ZONE_H, SCREEN_WIDTH, SCREEN_HEIGHT - EYES_ZONE_H, SSD1306_BLACK);
   display.drawFastHLine(0, EYES_ZONE_H, SCREEN_WIDTH, SSD1306_WHITE);
-
-  if (otaEmAndamento) {
-    display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
-    display.setCursor(0, 43);
-    display.printf("OTA %u%% %s", otaProgressoPct, otaStatusMsg);
-    int barraW = (int)(((uint32_t)otaProgressoPct * 124) / 100);
-    display.drawRect(1, 55, 126, 8, SSD1306_WHITE);
-    if (barraW > 0) display.fillRect(2, 56, barraW, 6, SSD1306_WHITE);
-    return;
-  }
-
-  const int arenaTop = 42, arenaH = 12, padH = 5;
-  if (jogos.usandoArenaExterna || jogos.modo == JOGO_PONG) {
-    for (int y = arenaTop; y < arenaTop + arenaH; y += 3) display.drawPixel(64, y, SSD1306_WHITE);
-    int padMochiY = arenaTop + (int)(constrain(jogos.pyMochi, 0.0f, 1.0f) * (arenaH - padH));
-    display.fillRect(2, padMochiY, 2, padH, SSD1306_WHITE);
-    if (!jogos.usandoArenaExterna) {
-      int padRivalY = arenaTop + (int)(constrain(jogos.pyRival, 0.0f, 1.0f) * (arenaH - padH));
-      display.fillRect(124, padRivalY, 2, padH, SSD1306_WHITE);
-    }
-    int ballX = 5 + (int)(constrain(jogos.bx, 0.0f, 1.0f) * 116);
-    int ballY = arenaTop + (int)(constrain(jogos.by, 0.0f, 1.0f) * (arenaH - 2));
-    display.fillRect(ballX, ballY, 2, 2, SSD1306_WHITE);
-  } else if (jogos.modo == JOGO_SNAKE) {
-    display.drawRect(15, arenaTop, 98, arenaH, SSD1306_WHITE);
-    for (uint8_t i = 0; i < jogos.snakeLen; i++) {
-      display.fillRect(17 + jogos.snakeX[i] * 4, arenaTop + 1 + jogos.snakeY[i], 3, 1, SSD1306_WHITE);
-    }
-    display.fillRect(17 + jogos.foodX * 4, arenaTop + 1 + jogos.foodY, 2, 2, SSD1306_WHITE);
-  } else if (jogos.modo == JOGO_BREAKOUT) {
-    for (uint8_t r = 0; r < BRK_ROWS; r++)
-      for (uint8_t c = 0; c < BRK_COLS; c++)
-        if (jogos.bricks[r][c]) display.fillRect(8 + c * 14, arenaTop + r, 11, 1, SSD1306_WHITE);
-    int px = 8 + (int)(jogos.brkPadX * 96);
-    display.fillRect(px, arenaTop + arenaH - 2, 16, 2, SSD1306_WHITE);
-    display.fillRect(8 + (int)(jogos.brkBx * 110), arenaTop + (int)(jogos.brkBy * (arenaH - 2)), 2, 2, SSD1306_WHITE);
-  } else if (jogos.modo == JOGO_FLAPPY) {
-    int by = arenaTop + (int)(jogos.flpY * (arenaH - 2));
-    display.fillRect(26, by, 3, 2, SSD1306_WHITE);
-    for (int i = 0; i < 2; i++) {
-      int px = 6 + (int)(jogos.pipeX[i] * 116);
-      if (px >= 4 && px <= 120) {
-        int gy = arenaTop + (int)(jogos.pipeGapY[i] * arenaH);
-        if (gy - 2 > arenaTop) display.fillRect(px, arenaTop, 4, (gy - 2) - arenaTop, SSD1306_WHITE);
-        if (gy + 2 < arenaTop + arenaH) display.fillRect(px, gy + 2, 4, (arenaTop + arenaH) - (gy + 2), SSD1306_WHITE);
-      }
-    }
-  } else if (jogos.modo == JOGO_TETRIS) {
-    display.drawRect(42, arenaTop, 44, arenaH, SSD1306_WHITE);
-    for (uint8_t r = 0; r < TET_ROWS; r++)
-      for (uint8_t c = 0; c < TET_COLS; c++)
-        if (jogos.tetGrid[r][c]) display.fillRect(44 + c * 4, arenaTop + 1 + (r * 10) / TET_ROWS, 3, 1, SSD1306_WHITE);
-  }
-
-  desenharTextoFalaOuRodape(agora, 56);
-}
-
-void desenharJogoTelaCheia(uint32_t agora) {
-  if (!oledOk) return;
-  display.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, SSD1306_BLACK);
-
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE);
-  display.setCursor(0, 1);
-  uint8_t skillPct = (uint8_t)(jogos.iaSkill * 100.0f + 0.5f);
-
-  if (jogos.modo == JOGO_PONG) {
-    display.printf("PONG M:%u R:%u IA:%u%%", jogos.ptsMochi, jogos.ptsRival, skillPct);
-    display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
-    const int top = 12, h = 51, padH = 12;
-    for (int y = top; y < top + h; y += 4) display.drawPixel(64, y, SSD1306_WHITE);
-    int pyM = top + (int)(constrain(jogos.pyMochi, 0.0f, 1.0f) * (h - padH));
-    int pyR = top + (int)(constrain(jogos.pyRival, 0.0f, 1.0f) * (h - padH));
-    display.fillRect(3, pyM, 3, padH, SSD1306_WHITE);
-    display.fillRect(122, pyR, 3, padH, SSD1306_WHITE);
-    int bx = 7 + (int)(constrain(jogos.bx, 0.0f, 1.0f) * 112);
-    int by = top + (int)(constrain(jogos.by, 0.0f, 1.0f) * (h - 3));
-    display.fillRect(bx, by, 3, 3, SSD1306_WHITE);
-  } else if (jogos.modo == JOGO_SNAKE) {
-    display.printf("SNAKE %u/%u IA:%u%%", jogos.snakeScore, jogos.snakeBest, skillPct);
-    display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
-    display.drawRect(3, 12, SNAKE_COLS * 5 + 2, SNAKE_ROWS * 5 + 2, SSD1306_WHITE);
-    for (uint8_t i = 0; i < jogos.snakeLen; i++) {
-      int16_t sx = 4 + jogos.snakeX[i] * 5;
-      int16_t sy = 13 + jogos.snakeY[i] * 5;
-      if (i == 0) display.fillRect(sx, sy, 5, 5, SSD1306_WHITE);
-      else display.drawRect(sx, sy, 5, 5, SSD1306_WHITE);
-    }
-    display.fillRect(5 + jogos.foodX * 5, 14 + jogos.foodY * 5, 3, 3, SSD1306_WHITE);
-  } else if (jogos.modo == JOGO_BREAKOUT) {
-    display.printf("BREAK %u L:%u IA:%u%%", jogos.brkScore, jogos.brkClears, skillPct);
-    display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
-    display.drawRect(2, 12, 124, 51, SSD1306_WHITE);
-    for (uint8_t r = 0; r < BRK_ROWS; r++) {
-      for (uint8_t c = 0; c < BRK_COLS; c++) {
-        if (jogos.bricks[r][c]) {
-          display.fillRect(5 + c * 15, 15 + r * 5, 13, 3, SSD1306_WHITE);
-        }
-      }
-    }
-    int px = 4 + (int)(constrain(jogos.brkPadX, 0.12f, 0.88f) * 98);
-    display.fillRect(px, 58, 22, 3, SSD1306_WHITE);
-    int bx = 4 + (int)(constrain(jogos.brkBx, 0.0f, 1.0f) * 117);
-    int by = 14 + (int)(constrain(jogos.brkBy, 0.0f, 1.0f) * 45);
-    display.fillRect(bx, by, 3, 3, SSD1306_WHITE);
-  } else if (jogos.modo == JOGO_FLAPPY) {
-    display.printf("FLAPPY %u/%u IA:%u%%", jogos.flpScore, jogos.flpBest, skillPct);
-    display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
-    const int top = 12, h = 51;
-    display.drawFastHLine(0, 63, SCREEN_WIDTH, SSD1306_WHITE);
-    int by = top + (int)(constrain(jogos.flpY, 0.0f, 1.0f) * (h - 5));
-    display.fillRect(26, by, 6, 5, SSD1306_WHITE);
-    display.drawPixel(30, by + 1, SSD1306_BLACK);
-    for (int i = 0; i < 2; i++) {
-      int px = 4 + (int)(jogos.pipeX[i] * 116);
-      if (px > -10 && px < 126) {
-        int gy = top + (int)(jogos.pipeGapY[i] * h);
-        int gapHalf = 9;
-        if (gy - gapHalf > top) {
-          display.fillRect(px, top, 10, (gy - gapHalf) - top, SSD1306_WHITE);
-          display.fillRect(px - 1, gy - gapHalf - 2, 12, 2, SSD1306_WHITE);
-        }
-        if (gy + gapHalf < top + h) {
-          display.fillRect(px, gy + gapHalf, 10, (top + h) - (gy + gapHalf), SSD1306_WHITE);
-          display.fillRect(px - 1, gy + gapHalf, 12, 2, SSD1306_WHITE);
-        }
-      }
-    }
-  } else if (jogos.modo == JOGO_TETRIS) {
-    display.printf("TETRIS L:%u IA:%u%%", jogos.tetLines, skillPct);
-    display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
-    const int wellX = 18, wellY = 12, cellW = 4, cellH = 3;
-    display.drawRect(wellX - 1, wellY - 1, TET_COLS * cellW + 2, TET_ROWS * cellH + 2, SSD1306_WHITE);
-    for (uint8_t r = 0; r < TET_ROWS; r++) {
-      for (uint8_t c = 0; c < TET_COLS; c++) {
-        if (jogos.tetGrid[r][c]) {
-          display.fillRect(wellX + c * cellW, wellY + r * cellH, cellW - 1, cellH - 1, SSD1306_WHITE);
-        }
-      }
-    }
-    for (uint8_t b = 0; b < 4; b++) {
-      int8_t dx = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetType][jogos.tetRot][b][0]);
-      int8_t dy = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetType][jogos.tetRot][b][1]);
-      int8_t gx = jogos.tetX + dx, gy = jogos.tetY + dy;
-      if (gx >= 0 && gx < TET_COLS && gy >= 0 && gy < TET_ROWS) {
-        display.fillRect(wellX + gx * cellW, wellY + gy * cellH, cellW - 1, cellH - 1, SSD1306_WHITE);
-      }
-    }
-    display.setCursor(66, 14);
-    display.print("PROX:");
-    for (uint8_t b = 0; b < 4; b++) {
-      int8_t dx = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetNextType][0][b][0]);
-      int8_t dy = (int8_t)pgm_read_byte(&TET_SHAPES[jogos.tetNextType][0][b][1]);
-      display.fillRect(72 + dx * 5, 25 + dy * 4, 4, 3, SSD1306_WHITE);
-    }
-    display.setCursor(66, 44);
-    display.printf("PTS:%u", jogos.tetScore);
-    display.setCursor(66, 54);
-    display.printf("v%s", MOCHI_FW_VERSION);
-  }
-
-  if (textoFalaAtual[0] != '\0' && (int32_t)(agora - falaExpiraMs) < 0) {
-    display.fillRect(0, 54, SCREEN_WIDTH, 10, SSD1306_BLACK);
-    display.drawFastHLine(0, 54, SCREEN_WIDTH, SSD1306_WHITE);
-    desenharTextoFalaOuRodape(agora, 56);
-  }
+  display.setTextSize(1); display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 43); display.printf("OTA %u%% %s", otaProgressoPct, otaStatusMsg);
+  int barraW = (int)(((uint32_t)otaProgressoPct * 124) / 100);
+  display.drawRect(1, 55, 126, 8, SSD1306_WHITE);
+  if (barraW > 0) display.fillRect(2, 56, barraW, 6, SSD1306_WHITE);
+  display.display();
 }
 
 // ==================== NVS & CSRF ====================
@@ -1275,10 +840,8 @@ void gerarCsrfToken() {
   snprintf(csrfToken, sizeof(csrfToken), "%08lx%08lx",
            (unsigned long)esp_random(), (unsigned long)esp_random());
 }
-
 bool validarCsrf() {
-  if (!server.hasArg("csrf")) return false;
-  return server.arg("csrf") == String(csrfToken);
+  return server.hasArg("csrf") && server.arg("csrf") == String(csrfToken);
 }
 
 void carregarConfigNvs() {
@@ -1289,8 +852,19 @@ void carregarConfigNvs() {
   String sTok  = prefs.getString("ota_tok", DEFAULT_OTA_TOKEN);
   String sLlmU = prefs.getString("llm_url", "");
   String sLlmK = prefs.getString("llm_key", "");
+  String sTz   = prefs.getString("tz_posix", DEFAULT_TZ_POSIX);
   cfg.otaIntervaloMin = prefs.getUInt("ota_min", DEFAULT_OTA_MIN);
+  cfg.dormirHora      = prefs.getUChar("dormir_h", DEFAULT_DORMIR_HORA);
+  cfg.dormirMin       = prefs.getUChar("dormir_m", DEFAULT_DORMIR_MIN);
+  cfg.acordarHora     = prefs.getUChar("acordar_h", DEFAULT_ACORDAR_HORA);
+  cfg.acordarMin      = prefs.getUChar("acordar_m", DEFAULT_ACORDAR_MIN);
+  cfg.sonoAtivo       = prefs.getBool("sono_on", true);
   prefs.end();
+
+  if (cfg.dormirHora > 23) cfg.dormirHora = DEFAULT_DORMIR_HORA;
+  if (cfg.dormirMin > 59)  cfg.dormirMin = DEFAULT_DORMIR_MIN;
+  if (cfg.acordarHora > 23) cfg.acordarHora = DEFAULT_ACORDAR_HORA;
+  if (cfg.acordarMin > 59)  cfg.acordarMin = DEFAULT_ACORDAR_MIN;
 
   strncpy(cfg.wifiSsid, sSsid.c_str(), sizeof(cfg.wifiSsid) - 1);
   strncpy(cfg.wifiPass, sPass.c_str(), sizeof(cfg.wifiPass) - 1);
@@ -1298,6 +872,7 @@ void carregarConfigNvs() {
   strncpy(cfg.otaToken, sTok.c_str(), sizeof(cfg.otaToken) - 1);
   strncpy(cfg.llmEndpoint, sLlmU.c_str(), sizeof(cfg.llmEndpoint) - 1);
   strncpy(cfg.llmKey, sLlmK.c_str(), sizeof(cfg.llmKey) - 1);
+  strncpy(cfg.tzPosix, sTz.c_str(), sizeof(cfg.tzPosix) - 1);
 }
 
 void salvarConfigNvs() {
@@ -1308,11 +883,17 @@ void salvarConfigNvs() {
   prefs.putString("ota_tok", cfg.otaToken);
   prefs.putString("llm_url", cfg.llmEndpoint);
   prefs.putString("llm_key", cfg.llmKey);
+  prefs.putString("tz_posix", cfg.tzPosix);
   prefs.putUInt("ota_min", cfg.otaIntervaloMin);
+  prefs.putUChar("dormir_h", cfg.dormirHora);
+  prefs.putUChar("dormir_m", cfg.dormirMin);
+  prefs.putUChar("acordar_h", cfg.acordarHora);
+  prefs.putUChar("acordar_m", cfg.acordarMin);
+  prefs.putBool("sono_on", cfg.sonoAtivo);
   prefs.end();
 }
 
-// ==================== OTA SEGURO (SEMVER + SHA-256 + FANFARRA DEPLOY) ====================
+// ==================== OTA SEGURO (SEMVER + SHA-256 + ROLLBACK) ====================
 int compararSemVer(const char* a, const char* b) {
   int aMaj = 0, aMin = 0, aPat = 0, bMaj = 0, bMin = 0, bPat = 0;
   sscanf(a, "%d.%d.%d", &aMaj, &aMin, &aPat);
@@ -1341,86 +922,56 @@ bool extrairCampoJsonSimples(const String& json, const char* chave, char* out, s
   return true;
 }
 
-void renderizarTelaOtaAgora(const char* msg, uint8_t pct) {
-  strncpy(otaStatusMsg, msg, sizeof(otaStatusMsg) - 1);
-  otaStatusMsg[sizeof(otaStatusMsg) - 1] = '\0';
-  otaProgressoPct = pct;
-  atualizarLeds(millis());
-  if (oledOk) {
-    roboEyes.update();
-    desenharFaixaInferior(millis());
-    display.display();
-  }
-}
-
 bool executarAtualizacaoOta(bool forcar) {
   if (WiFi.status() != WL_CONNECTED) {
-    expressarSentimento(SENT_CONFUSO, "Sem Wi-Fi p/ OTA", true, 2500, true);
+    if (!estaDormindo) expressarSentimento(SENT_CONFUSO, "Sem Wi-Fi p/ OTA", true, 2500);
     return false;
   }
   if (cfg.otaUrl[0] == '\0') return false;
 
   otaEmAndamento = true;
-  telaAtual = TELA_OLHOS;
   buzzer.parar();
   renderizarTelaOtaAgora("Checando...", 5);
 
   WiFiClientSecure client;
   client.setInsecure();
-
   HTTPClient http;
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(12000);
-  if (!http.begin(client, cfg.otaUrl)) {
-    otaEmAndamento = false;
-    return false;
-  }
+  if (!http.begin(client, cfg.otaUrl)) { otaEmAndamento = false; return false; }
   if (cfg.otaToken[0] != '\0') http.addHeader("Authorization", String("Bearer ") + cfg.otaToken);
 
   int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    http.end();
-    otaEmAndamento = false;
-    return false;
-  }
-
+  if (code != HTTP_CODE_OK) { http.end(); otaEmAndamento = false; return false; }
   String manifesto = http.getString();
   http.end();
 
   char novaVersao[24] = {0}, binUrl[224] = {0}, shaEsperado[72] = {0};
   if (!extrairCampoJsonSimples(manifesto, "version", novaVersao, sizeof(novaVersao)) ||
       !extrairCampoJsonSimples(manifesto, "url", binUrl, sizeof(binUrl))) {
-    otaEmAndamento = false;
-    return false;
+    otaEmAndamento = false; return false;
   }
   extrairCampoJsonSimples(manifesto, "sha256", shaEsperado, sizeof(shaEsperado));
 
   if (!forcar && compararSemVer(novaVersao, MOCHI_FW_VERSION) <= 0) {
-    otaEmAndamento = false;
-    return false;
+    otaEmAndamento = false; return false;
   }
 
   renderizarTelaOtaAgora(novaVersao, 15);
-
   client.stop();
+
   WiFiClientSecure binClient;
   binClient.setInsecure();
-
   HTTPClient httpBin;
   httpBin.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   httpBin.setTimeout(20000);
-  if (!httpBin.begin(binClient, binUrl)) {
-    otaEmAndamento = false;
-    return false;
-  }
+  if (!httpBin.begin(binClient, binUrl)) { otaEmAndamento = false; return false; }
   if (cfg.otaToken[0] != '\0') httpBin.addHeader("Authorization", String("Bearer ") + cfg.otaToken);
 
   int binCode = httpBin.GET();
   int totalBytes = httpBin.getSize();
   if (binCode != HTTP_CODE_OK || totalBytes <= 0 || !Update.begin((size_t)totalBytes, U_FLASH)) {
-    httpBin.end();
-    otaEmAndamento = false;
-    return false;
+    httpBin.end(); otaEmAndamento = false; return false;
   }
 
   WiFiClient* stream = httpBin.getStreamPtr();
@@ -1440,11 +991,7 @@ bool executarAtualizacaoOta(bool forcar) {
       if (lidos > 0) {
         mbedtls_sha256_update(&shaCtx, buf, (size_t)lidos);
         if (Update.write(buf, (size_t)lidos) != (size_t)lidos) {
-          Update.abort();
-          mbedtls_sha256_free(&shaCtx);
-          httpBin.end();
-          otaEmAndamento = false;
-          return false;
+          Update.abort(); mbedtls_sha256_free(&shaCtx); httpBin.end(); otaEmAndamento = false; return false;
         }
         baixados += (size_t)lidos;
         if (millis() - ultimoRender > 250) {
@@ -1466,89 +1013,81 @@ bool executarAtualizacaoOta(bool forcar) {
   shaCalculado[64] = '\0';
 
   if (strlen(shaEsperado) == 64 && strcasecmp(shaEsperado, shaCalculado) != 0) {
-    Update.abort();
-    otaEmAndamento = false;
-    expressarSentimento(SENT_ASSUSTADO, "SHA-256 invalido!", true, 3000, true);
+    Update.abort(); otaEmAndamento = false;
+    expressarSentimento(SENT_ASSUSTADO, "SHA-256 invalido!", true, 3000);
     return false;
   }
 
   renderizarTelaOtaAgora("Finalizando...", 95);
-  if (!Update.end(true) || !Update.isFinished()) {
-    otaEmAndamento = false;
-    return false;
-  }
+  if (!Update.end(true) || !Update.isFinished()) { otaEmAndamento = false; return false; }
 
-  // Persiste flag em NVS para tocar a fanfarra tambem no boot da nova versao
-  prefs.begin("mochi_cfg", false);
+  prefs.begin("mochi_ota", false);
   prefs.putBool("deploy_fanfare", true);
-  prefs.putString("deploy_ver", novaVersao);
   prefs.end();
 
-  // Toca a fanfarra de vitoria de deploy (523, 659, 784, 1047, 784, 1047 Hz) apos OTA sucesso
-  ledBaseV = 255; ledBaseA = 220; ledBaseR = 40; ledModoAtual = LED_MODO_ARCO_IRIS;
-  renderizarTelaOtaAgora("OTA OK! Vitoria!", 100);
-  buzzer.tocarFanfarraDeploy();
-
-  uint32_t tLimite = millis() + 1500;
-  while (buzzer.estaOcupado() && (int32_t)(millis() - tLimite) < 0) {
-    uint32_t ag = millis();
-    buzzer.update(ag);
-    atualizarLeds(ag);
-    yield();
-  }
-
+  renderizarTelaOtaAgora("OTA OK! Reiniciando", 100);
+  delay(500);
   ESP.restart();
   return true;
 }
 
-// ==================== SERIAL & PORTAL (CSRF) ====================
+// ==================== LLM NUVEM GRATUITA (OPCIONAL) + FALLBACK OFFLINE ====================
+void gerarPensamentoComFallback(uint32_t agora) {
+  if (estaDormindo) return;
+  if (WiFi.status() == WL_CONNECTED && cfg.llmEndpoint[0] != '\0') {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(3500);
+    if (http.begin(client, cfg.llmEndpoint)) {
+      http.addHeader("Content-Type", "application/json");
+      if (cfg.llmKey[0] != '\0') http.addHeader("Authorization", String("Bearer ") + cfg.llmKey);
+      String payload = String("{\"prompt\":\"Fale 1 frase curta em PT-BR como robo Mochi, jogo=") +
+                       NOMES_JOGOS[jogos.jogoAtual] + "\"}";
+      if (http.POST(payload) == HTTP_CODE_OK) {
+        String resp = http.getString();
+        int p = resp.indexOf("\"reply\"");
+        if (p >= 0) {
+          p = resp.indexOf(':', p);
+          int q1 = resp.indexOf('"', p + 1);
+          int q2 = (q1 >= 0) ? resp.indexOf('"', q1 + 1) : -1;
+          if (q1 >= 0 && q2 > q1) {
+            expressarSentimento(SENT_CURIOSO, resp.substring(q1 + 1, q2).c_str(), true, 4000);
+            http.end();
+            proxVozEspontaneaMs = agora + 9000;
+            return;
+          }
+        }
+      }
+      http.end();
+    }
+  }
+  uint8_t idx = (uint8_t)random(0, QTD_FRASES_IDLE);
+  if (idx == ultimoIndiceFrase) idx = (idx + 1) % QTD_FRASES_IDLE;
+  ultimoIndiceFrase = idx;
+  FraseEspontanea item;
+  memcpy_P(&item, &FRASES_IDLE[idx], sizeof(FraseEspontanea));
+  expressarSentimento(item.sent, item.texto, true, 3600);
+  proxVozEspontaneaMs = agora + (uint32_t)random(6500, 10501);
+}
+
+// ==================== SERIAL & PORTAL ====================
 void processarComandoLinha(const char* raw) {
   if (!raw || raw[0] == '\0' || raw[0] == '{') return;
   if (strncmp(raw, "HB|", 3) == 0) { ultimoPacoteExternoMs = millis(); linkExternoAtivo = true; return; }
   if (strncmp(raw, "OTA|CHECK", 9) == 0) { executarAtualizacaoOta(true); return; }
-  if (strncmp(raw, "FANFARRA|DEPLOY", 15) == 0) {
-    expressarSentimento(SENT_VITORIOSO, "Deploy Vitoria!", false, 3500, true);
-    buzzer.tocarFanfarraDeploy();
-    return;
-  }
+  if (strncmp(raw, "SLEEP|ON", 8) == 0) { entrarModoSono(true); return; }
+  if (strncmp(raw, "SLEEP|OFF", 9) == 0) { acordarMochi(true); return; }
   if (strncmp(raw, "MODE|AUTO", 9) == 0) { jogos.usandoArenaExterna = false; return; }
-  if (strncmp(raw, "VIEW|FULL", 9) == 0) { alternarTelaOled(TELA_JOGO_FULL, TEMPO_TELA_JOGO_MS); return; }
-  if (strncmp(raw, "VIEW|EYES", 9) == 0) { alternarTelaOled(TELA_OLHOS, TEMPO_TELA_OLHOS_MS); return; }
-  if (strncmp(raw, "JOGO|", 5) == 0) {
-    const char* j = raw + 5;
-    if (strcasecmp(j, "PONG") == 0) selecionarModoJogo(JOGO_PONG, true);
-    else if (strcasecmp(j, "SNAKE") == 0) selecionarModoJogo(JOGO_SNAKE, true);
-    else if (strcasecmp(j, "BREAKOUT") == 0 || strcasecmp(j, "BREAK") == 0) selecionarModoJogo(JOGO_BREAKOUT, true);
-    else if (strcasecmp(j, "FLAPPY") == 0) selecionarModoJogo(JOGO_FLAPPY, true);
-    else if (strcasecmp(j, "TETRIS") == 0) selecionarModoJogo(JOGO_TETRIS, true);
-    return;
-  }
   if (strncmp(raw, "GAME|", 5) == 0) {
-    const char* p = raw + 5;
-    float vals[6] = {0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 1.0f};
-    int idx = 0;
-    while (*p != '\0' && idx < 6) {
-      const char* v = strchr(p, ',');
-      char tok[24];
-      size_t len = v ? (size_t)(v - p) : strlen(p);
-      if (len >= sizeof(tok)) len = sizeof(tok) - 1;
-      memcpy(tok, p, len); tok[len] = '\0';
-      char* endPtr = nullptr;
-      float f = strtof(tok, &endPtr);
-      if (endPtr != tok && isfinite(f)) vals[idx] = f;
-      idx++;
-      if (!v) break;
-      p = v + 1;
+    if (estaDormindo) return;
+    int modeIdx = atoi(raw + 5);
+    if (modeIdx >= 0 && modeIdx < JOGO_COUNT) {
+      jogos.jogoAtual = (TipoJogo)modeIdx;
+      modoTelaAtual = TELA_JOGO_FULL;
+      ultimoTrocaTelaMs = millis();
+      resetJogoAtual();
     }
-    jogos.bx = constrain((vals[0] > 1.5f) ? vals[0] / 128.0f : vals[0], 0.0f, 1.0f);
-    jogos.by = constrain((vals[1] > 1.5f) ? vals[1] / 64.0f  : vals[1], 0.0f, 1.0f);
-    jogos.pyMochi = constrain((vals[2] > 1.5f) ? vals[2] / 64.0f : vals[2], 0.0f, 1.0f);
-    jogos.ptsMochi = (uint16_t)max(0.0f, vals[3]);
-    jogos.melhorSequencia = (uint16_t)max(0.0f, vals[4]);
-    jogos.episodio = (uint16_t)max(1.0f, vals[5]);
-    jogos.usandoArenaExterna = true;
-    ultimoPacoteExternoMs = millis();
-    linkExternoAtivo = true;
     return;
   }
   const char* sep = strchr(raw, '|');
@@ -1559,7 +1098,7 @@ void processarComandoLinha(const char* raw) {
     memcpy(nomeSent, raw, nLen); nomeSent[nLen] = '\0';
     ultimoPacoteExternoMs = millis();
     linkExternoAtivo = true;
-    expressarSentimento(MochiBuzzerSequencer::parseNome(nomeSent), sep + 1, true, 4000, true);
+    expressarSentimento(MochiBuzzerSequencer::parseNome(nomeSent), sep + 1, true, 4000);
   }
 }
 
@@ -1579,18 +1118,62 @@ void lerSerialNaoBloqueante() {
   }
 }
 
+void parsearHoraInput(const String& str, uint8_t& outH, uint8_t& outM) {
+  int sep = str.indexOf(':');
+  if (sep > 0) {
+    int h = str.substring(0, sep).toInt();
+    int m = str.substring(sep + 1).toInt();
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      outH = (uint8_t)h;
+      outM = (uint8_t)m;
+    }
+  }
+}
+
 void configurarRotasWeb() {
   server.on("/", HTTP_GET, []() {
+    char bufDormir[8], bufAcordar[8], bufHoraAtual[32];
+    formatarHoraMin(cfg.dormirHora, cfg.dormirMin, bufDormir, sizeof(bufDormir));
+    formatarHoraMin(cfg.acordarHora, cfg.acordarMin, bufAcordar, sizeof(bufAcordar));
+
+    struct tm ti;
+    if (obterHoraLocal(ti)) {
+      snprintf(bufHoraAtual, sizeof(bufHoraAtual), "%02d:%02d:%02d (%s)",
+               ti.tm_hour, ti.tm_min, ti.tm_sec, cfg.tzPosix);
+    } else {
+      snprintf(bufHoraAtual, sizeof(bufHoraAtual), "Aguardando NTP (%s)", cfg.tzPosix);
+    }
+
     String html = F("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                    "<title>Mochi v1.3.1</title><style>body{font-family:sans-serif;background:#111;color:#eee;padding:14px;max-width:480px;margin:auto}"
+                    "<title>Mochi v1.3.2</title><style>body{font-family:sans-serif;background:#111;color:#eee;padding:14px;max-width:480px;margin:auto}"
                     "input,select,button{width:100%;padding:9px;margin:5px 0;border-radius:6px;border:1px solid #444;background:#222;color:#fff;box-sizing:border-box}"
-                    "button{background:#1e88e5;border:none;font-weight:bold;cursor:pointer}.card{background:#1b1b1b;padding:12px;border-radius:8px;margin-bottom:12px}</style></head><body>"
+                    "button{background:#1e88e5;border:none;font-weight:bold;cursor:pointer}.card{background:#1b1b1b;padding:12px;border-radius:8px;margin-bottom:12px}"
+                    ".row{display:flex;gap:8px}.row>div{flex:1}.badge{display:inline-block;padding:3px 8px;border-radius:12px;font-size:12px;background:#2e7d32}</style></head><body>"
                     "<h2>Mochi v");
     html += MOCHI_FW_VERSION;
-    html += F("</h2><div class='card'><form action='/salvar' method='POST'>"
+    html += F("</h2><div class='card'><div>Status: <span class='badge' style='background:");
+    html += estaDormindo ? F("#4527a0'>Dormindo (Modo Sono)") : F("#2e7d32'>Acordado (Ativo)");
+    html += F("</span></div><div style='margin-top:6px;font-size:13px;color:#bbb'>Hora NTP: ");
+    html += bufHoraAtual;
+    html += F("</div><form action='/sono_toggle' method='POST' style='margin-top:8px'><input type='hidden' name='csrf' value='");
+    html += csrfToken;
+    html += F("'><button style='background:");
+    html += estaDormindo ? F("#f57c00'>Acordar Mochi Agora</button>") : F("#5e35b1'>Colocar para Dormir Agora</button>");
+    html += F("</form></div><div class='card'><form action='/salvar' method='POST'>"
               "<input type='hidden' name='csrf' value='");
     html += csrfToken;
-    html += F("'><label>Wi-Fi SSID</label><input name='ssid' value='");
+    html += F("'><h3>Horario de Sono (NTP)</h3><div class='row'><div><label>Dormir</label><input type='time' name='dormir' value='");
+    html += bufDormir;
+    html += F("'></div><div><label>Acordar</label><input type='time' name='acordar' value='");
+    html += bufAcordar;
+    html += F("'></div></div><label>Sono Programado</label><select name='sono_ativo'>"
+              "<option value='1'");
+    if (cfg.sonoAtivo) html += F(" selected");
+    html += F(">Ativado (23h-7h padrao)</option><option value='0'");
+    if (!cfg.sonoAtivo) html += F(" selected");
+    html += F(">Desativado</option></select><label>Fuso Horario POSIX (America/Belem = BRT3)</label><input name='tz' value='");
+    html += cfg.tzPosix;
+    html += F("'><h3>Wi-Fi, IA &amp; OTA</h3><label>Wi-Fi SSID</label><input name='ssid' value='");
     html += cfg.wifiSsid;
     html += F("'><label>Senha Wi-Fi</label><input type='password' name='pass' value='");
     html += cfg.wifiPass;
@@ -1600,27 +1183,31 @@ void configurarRotasWeb() {
     html += cfg.llmEndpoint;
     html += F("'><label>Chave LLM (opcional)</label><input type='password' name='llm_key' value='");
     html += cfg.llmKey;
-    html += F("'><button type='submit'>Salvar (NVS)</button></form></div>"
-              "<div class='card'><form action='/jogo' method='POST'><input type='hidden' name='csrf' value='");
-    html += csrfToken;
-    html += F("'><label>Jogo Autonomo</label><select name='modo'>"
-              "<option value='0'>Pong (Q-Learning)</option>"
-              "<option value='1'>Snake</option>"
-              "<option value='2'>Breakout</option>"
-              "<option value='3'>Flappy</option>"
-              "<option value='4'>Tetris</option></select>"
-              "<button type='submit' style='background:#6a1b9a'>Trocar Jogo &amp; Tela Cheia</button></form>"
-              "<form action='/fanfarra' method='POST'><input type='hidden' name='csrf' value='");
-    html += csrfToken;
-    html += F("'><button style='background:#ef6c00'>Testar Fanfarra Deploy</button></form>"
+    html += F("'><button type='submit'>Salvar (NVS)</button></form>"
               "<form action='/ota' method='POST'><input type='hidden' name='csrf' value='");
     html += csrfToken;
     html += F("'><button style='background:#2e7d32'>OTA Agora</button></form></div></body></html>");
     server.send(200, "text/html", html);
   });
 
+  server.on("/sono_toggle", HTTP_POST, []() {
+    if (!validarCsrf()) { server.send(403, "text/plain", "CSRF invalido"); return; }
+    if (estaDormindo) acordarMochi(true);
+    else entrarModoSono(true);
+    server.sendHeader("Location", "/");
+    server.send(303);
+  });
+
   server.on("/salvar", HTTP_POST, []() {
     if (!validarCsrf()) { server.send(403, "text/plain", "CSRF invalido"); return; }
+    if (server.hasArg("dormir"))  parsearHoraInput(server.arg("dormir"), cfg.dormirHora, cfg.dormirMin);
+    if (server.hasArg("acordar")) parsearHoraInput(server.arg("acordar"), cfg.acordarHora, cfg.acordarMin);
+    if (server.hasArg("sono_ativo")) cfg.sonoAtivo = (server.arg("sono_ativo") == "1");
+    if (server.hasArg("tz") && server.arg("tz").length() > 0) {
+      strncpy(cfg.tzPosix, server.arg("tz").c_str(), sizeof(cfg.tzPosix) - 1);
+      cfg.tzPosix[sizeof(cfg.tzPosix) - 1] = '\0';
+      configTzTime(cfg.tzPosix, "pool.ntp.org", "a.st1.ntp.br", "time.nist.gov");
+    }
     if (server.hasArg("ssid")) strncpy(cfg.wifiSsid, server.arg("ssid").c_str(), sizeof(cfg.wifiSsid) - 1);
     if (server.hasArg("pass")) strncpy(cfg.wifiPass, server.arg("pass").c_str(), sizeof(cfg.wifiPass) - 1);
     if (server.hasArg("url") && server.arg("url").length() > 5) strncpy(cfg.otaUrl, server.arg("url").c_str(), sizeof(cfg.otaUrl) - 1);
@@ -1632,27 +1219,10 @@ void configurarRotasWeb() {
     server.send(303);
   });
 
-  server.on("/jogo", HTTP_POST, []() {
-    if (!validarCsrf()) { server.send(403, "text/plain", "CSRF invalido"); return; }
-    int m = server.hasArg("modo") ? server.arg("modo").toInt() : 0;
-    selecionarModoJogo((ModoJogo)constrain(m, 0, JOGO_COUNT - 1), true);
-    alternarTelaOled(TELA_JOGO_FULL, TEMPO_TELA_JOGO_MS);
-    server.sendHeader("Location", "/");
-    server.send(303);
-  });
-
-  server.on("/fanfarra", HTTP_POST, []() {
-    if (!validarCsrf()) { server.send(403, "text/plain", "CSRF invalido"); return; }
-    expressarSentimento(SENT_VITORIOSO, "Deploy Vitoria!", false, 3500, true);
-    buzzer.tocarFanfarraDeploy();
-    server.sendHeader("Location", "/");
-    server.send(303);
-  });
-
   server.on("/ota", HTTP_POST, []() {
     if (!validarCsrf()) { server.send(403, "text/plain", "CSRF invalido"); return; }
-    otaSolicitadoViaWeb = true;
-    server.send(200, "text/plain", "OTA iniciado no Mochi!");
+    server.send(200, "text/plain", "OTA disparado");
+    executarAtualizacaoOta(true);
   });
 
   server.begin();
@@ -1675,11 +1245,20 @@ void atualizarBotao(uint32_t agora) {
       if (resetAvisado) {
         prefs.begin("mochi_cfg", false); prefs.clear(); prefs.end();
         carregarConfigNvs();
-        expressarSentimento(SENT_SURPRESO, "NVS resetada!", true, 3000, true);
+        if (estaDormindo) acordarMochi(true);
+        expressarSentimento(SENT_SURPRESO, "NVS resetada!", true, 3000);
       } else if (!otaDisparado) {
-        jogos.iaSkill = min(1.00f, jogos.iaSkill + 0.05f);
-        expressarSentimento(SENT_APAIXONADO, "Carinho! IA +5%", true, 3000, true);
-        Serial.printf("EVT|BTN_PRESS|%lu\n", (unsigned long)agora);
+        if (estaDormindo) {
+          // Clique curto no botao D0 acorda o Mochi imediatamente
+          acordarMochi(true);
+          Serial.printf("EVT|WAKE_BTN|%lu\n", (unsigned long)agora);
+        } else {
+          jogos.jogoAtual = (TipoJogo)((jogos.jogoAtual + 1) % JOGO_COUNT);
+          modoTelaAtual = TELA_JOGO_FULL;
+          ultimoTrocaTelaMs = agora;
+          resetJogoAtual();
+          expressarSentimento(SENT_ANIMADO, "Proximo jogo!", true, 2400);
+        }
       }
     }
   }
@@ -1691,7 +1270,8 @@ void atualizarBotao(uint32_t agora) {
       executarAtualizacaoOta(true);
     } else if (!resetAvisado && held >= HOLD_RESET_BTN_MS) {
       resetAvisado = true;
-      expressarSentimento(SENT_ASSUSTADO, "SOLTE: ZERAR NVS", true, 3000, true);
+      if (estaDormindo) acordarMochi(true);
+      expressarSentimento(SENT_ASSUSTADO, "SOLTE: ZERAR NVS", true, 3000);
     }
   }
 }
@@ -1707,6 +1287,11 @@ void setup() {
     if (otaState == ESP_OTA_IMG_PENDING_VERIFY) esp_ota_mark_app_valid_cancel_rollback();
   }
 
+  prefs.begin("mochi_ota", false);
+  fanfarraDeployPendente = prefs.getBool("deploy_fanfare", false);
+  if (fanfarraDeployPendente) prefs.putBool("deploy_fanfare", false);
+  prefs.end();
+
   pinMode(PIN_LED_VERDE, OUTPUT);
   pinMode(PIN_LED_AMARELO, OUTPUT);
   pinMode(PIN_LED_VERMELHO, OUTPUT);
@@ -1718,40 +1303,34 @@ void setup() {
   oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
   if (oledOk) {
     display.setRotation(OLED_ROTATION);
+    display.ssd1306_command(SSD1306_SETCONTRAST);
+    display.ssd1306_command(0xCF);
     display.clearDisplay();
     roboEyes.begin(SCREEN_WIDTH, EYES_ZONE_H, 50);
     roboEyes.setDisplayColors(SSD1306_BLACK, SSD1306_WHITE);
   }
 
   carregarConfigNvs();
+  configTzTime(cfg.tzPosix, "pool.ntp.org", "a.st1.ntp.br", "time.nist.gov");
+
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(DEFAULT_AP_SSID, DEFAULT_AP_PASS);
   if (cfg.wifiSsid[0] != '\0') WiFi.begin(cfg.wifiSsid, cfg.wifiPass);
   configurarRotasWeb();
 
-  selecionarModoJogo(JOGO_PONG, false);
-
-  // Verifica se acabou de subir nova versao via OTA para tocar a fanfarra de deploy no boot
-  prefs.begin("mochi_cfg", false);
-  bool tocarFanfarraBoot = prefs.getBool("deploy_fanfare", false);
-  String ultimaVerBoot = prefs.getString("boot_ver", "");
-  if (tocarFanfarraBoot || (ultimaVerBoot.length() > 0 && ultimaVerBoot != String(MOCHI_FW_VERSION))) {
-    tocarFanfarraBoot = true;
-  }
-  prefs.putBool("deploy_fanfare", false);
-  prefs.putString("boot_ver", MOCHI_FW_VERSION);
-  prefs.end();
-
-  if (tocarFanfarraBoot) {
-    expressarSentimento(SENT_VITORIOSO, "Deploy v" MOCHI_FW_VERSION " OK!", false, 4500, true);
-    buzzer.tocarFanfarraDeploy();
-  } else {
-    expressarSentimento(SENT_FELIZ, "Mochi v" MOCHI_FW_VERSION " online!", true, 3600, true);
-  }
-
-  proxAlternanciaTelaMs = millis() + TEMPO_TELA_OLHOS_MS;
+  resetJogoAtual();
+  ultimoTrocaTelaMs = millis();
   proxVozEspontaneaMs = millis() + 7000;
   ultimoCheckOtaMs = millis();
+
+  if (fanfarraDeployPendente) {
+    modoTelaAtual = TELA_OLHOS_FULL;
+    expressarSentimento(SENT_VITORIOSO, "Deploy OTA v1.3.2 OK!", false, 4500);
+    buzzer.tocarFanfarraDeployOta();
+  } else {
+    expressarSentimento(SENT_FELIZ, "Mochi v1.3.2 online!", true, 3600);
+  }
+
   Serial.printf("STATUS|AUTONOMO|%lu\n", (unsigned long)millis());
 }
 
@@ -1761,35 +1340,20 @@ void loop() {
   lerSerialNaoBloqueante();
   server.handleClient();
   atualizarBotao(agora);
-
-  if (otaSolicitadoViaWeb) {
-    otaSolicitadoViaWeb = false;
-    executarAtualizacaoOta(true);
-  }
+  atualizarEstadoSono(agora);
 
   if (linkExternoAtivo && (agora - ultimoPacoteExternoMs > WATCHDOG_LINK_MS)) {
     linkExternoAtivo = false;
     jogos.usandoArenaExterna = false;
-    expressarSentimento(SENT_CONFIANTE, "Jogos autonomos!", true, 2600, true);
   }
 
-  static uint32_t ultimoTickJogosMs = 0;
-  if (!otaEmAndamento && (agora - ultimoTickJogosMs >= TICK_JOGOS_MS)) {
-    ultimoTickJogosMs = agora;
+  static uint32_t ultimoTickJogoMs = 0;
+  if (!otaEmAndamento && !estaDormindo && (agora - ultimoTickJogoMs >= TICK_JOGO_MS)) {
+    ultimoTickJogoMs = agora;
     passoJogos(agora);
   }
 
-  // Alterna suavemente entre janela de olhos e janela de jogo em tela cheia (128x64)
-  if (!otaEmAndamento && alternanciaTelaAtiva && !jogos.usandoArenaExterna &&
-      (int32_t)(agora - proxAlternanciaTelaMs) >= 0) {
-    if (telaAtual == TELA_OLHOS) {
-      alternarTelaOled(TELA_JOGO_FULL, TEMPO_TELA_JOGO_MS);
-    } else {
-      alternarTelaOled(TELA_OLHOS, TEMPO_TELA_OLHOS_MS);
-    }
-  }
-
-  if (!otaEmAndamento && (int32_t)(agora - proxVozEspontaneaMs) >= 0) {
+  if (!otaEmAndamento && !estaDormindo && (int32_t)(agora - proxVozEspontaneaMs) >= 0) {
     gerarPensamentoComFallback(agora);
   }
 
@@ -1798,11 +1362,16 @@ void loop() {
   static uint32_t ultimoFrameOledMs = 0;
   if (oledOk && (agora - ultimoFrameOledMs >= FRAME_OLED_MS)) {
     ultimoFrameOledMs = agora;
-    if (otaEmAndamento || telaAtual == TELA_OLHOS || jogos.usandoArenaExterna) {
+    if (estaDormindo) {
+      display.clearDisplay();
       roboEyes.update();
-      desenharFaixaInferior(agora);
+      desenharFaixaInferiorOlhos(agora);
+    } else if (modoTelaAtual == TELA_JOGO_FULL) {
+      desenharJogoTelaCheia();
     } else {
-      desenharJogoTelaCheia(agora);
+      display.clearDisplay();
+      roboEyes.update();
+      desenharFaixaInferiorOlhos(agora);
     }
     display.display();
   }

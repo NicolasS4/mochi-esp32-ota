@@ -83,7 +83,7 @@ static const PerfilSentimento PERFIS_SENTIMENTOS[SENT_COUNT] PROGMEM = {
   {"PENSATIVO",     60, 150,   0, LED_MODO_PULSO_SUAVE,  3, {{494, 65, 30}, {587, 65, 30}, {659, 90, 0},  {0,0,0},    {0,0,0}}}
 };
 
-// Fanfarra de deploy/OTA v1.3.1: 523, 659, 784, 1047, 784, 1047 Hz
+// Fanfarra de deploy/OTA (v1.3.1+): 523, 659, 784, 1047, 784, 1047 Hz
 static const NotaMochi FANFARRA_DEPLOY_OTA[6] PROGMEM = {
   {523,  95, 30},
   {659,  95, 30},
@@ -91,6 +91,21 @@ static const NotaMochi FANFARRA_DEPLOY_OTA[6] PROGMEM = {
   {1047, 130, 40},
   {784,  95, 35},
   {1047, 220, 0}
+};
+
+// Som suave de sono / respiracao noturna (v1.3.2)
+static const NotaMochi SOM_DORMINDO[3] PROGMEM = {
+  {294, 140, 65},
+  {247, 170, 75},
+  {196, 230, 0}
+};
+
+// Melodia suave de despertar (v1.3.2)
+static const NotaMochi SOM_ACORDAR[4] PROGMEM = {
+  {392,  80, 25},
+  {494,  80, 25},
+  {587,  95, 25},
+  {784, 150, 0}
 };
 
 class MochiBuzzerSequencer {
@@ -105,7 +120,7 @@ public:
 
   explicit MochiBuzzerSequencer(uint8_t pin)
       : buzzerPin(pin), estado(ESTADO_IDLE), idxNota(0), qtdSeq(0),
-        proxEventoMs(0), freqAtual(0) {
+        emPausa(false), proxEventoMs(0), freqAtual(0) {
     memset(seqAtual, 0, sizeof(seqAtual));
   }
 
@@ -125,6 +140,7 @@ public:
     estado = ESTADO_IDLE;
     idxNota = 0;
     qtdSeq = 0;
+    emPausa = false;
     aplicarFrequencia(0);
   }
 
@@ -148,15 +164,37 @@ public:
     qtdSeq = (p.qtdNotas > 6) ? 6 : p.qtdNotas;
     memcpy(seqAtual, p.notas, qtdSeq * sizeof(NotaMochi));
     idxNota = 0;
+    emPausa = false;
     estado = ESTADO_NOTA;
     iniciarNota(millis());
   }
 
-  void tocarFanfarraDeploy() {
+  void tocarFanfarraDeployOta() {
     qtdSeq = 6;
     memcpy_P(seqAtual, FANFARRA_DEPLOY_OTA, sizeof(FANFARRA_DEPLOY_OTA));
     idxNota = 0;
+    emPausa = false;
     estado = ESTADO_FANFARRA;
+    iniciarNota(millis());
+  }
+
+  void tocarSomDormindo() {
+    if (estado == ESTADO_FANFARRA) return;
+    qtdSeq = 3;
+    memcpy_P(seqAtual, SOM_DORMINDO, sizeof(SOM_DORMINDO));
+    idxNota = 0;
+    emPausa = false;
+    estado = ESTADO_NOTA;
+    iniciarNota(millis());
+  }
+
+  void tocarSomAcordar() {
+    if (estado == ESTADO_FANFARRA) return;
+    qtdSeq = 4;
+    memcpy_P(seqAtual, SOM_ACORDAR, sizeof(SOM_ACORDAR));
+    idxNota = 0;
+    emPausa = false;
+    estado = ESTADO_NOTA;
     iniciarNota(millis());
   }
 
@@ -178,15 +216,17 @@ public:
     }
 
     const NotaMochi& n = seqAtual[idxNota];
-    if (estado == ESTADO_NOTA || estado == ESTADO_FANFARRA) {
+    if (!emPausa) {
       aplicarFrequencia(0);
       if (n.pausaMs > 0) {
+        emPausa = true;
         proxEventoMs = agora + n.pausaMs;
         return;
       }
     }
 
     idxNota++;
+    emPausa = false;
     if (idxNota >= qtdSeq) {
       parar();
       return;
@@ -216,6 +256,7 @@ private:
   EstadoBuzzer estado;
   uint8_t idxNota;
   uint8_t qtdSeq;
+  bool emPausa;
   uint32_t proxEventoMs;
   uint32_t freqAtual;
   NotaMochi seqAtual[6];
